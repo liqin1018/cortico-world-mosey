@@ -2402,7 +2402,7 @@ check(
   JSON.stringify(loose).slice(0, 200),
 );
 world.dyReplyReadMs = 20;
-world.douyin.commentReplies = () => new Promise(() => {});
+world.douyin.commentReplies = () => new Promise((resolve) => setTimeout(() => resolve([]), 200));
 world.dyReplyAt = 0;
 const stalledAt = Date.now();
 const stalled = await world.douyinMyReplies();

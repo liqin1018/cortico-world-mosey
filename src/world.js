@@ -271,6 +271,24 @@ export class StrollWorld {
       }, 20000);
     }
     this.store.load();
+    /**
+     * 重启后把「还没回完的 @」所在的楼补回监控。
+     *
+     * 通知列表可能把旧 @ 顶上来，正在聊的那层楼反而被挤出 5 条之外；
+     * `dyPendingAt` 是最后一条还没处理的 @，它所在楼层必须继续盯。
+     */
+    const pendingAt = this.store.data.dyPendingAt;
+    if (
+      pendingAt &&
+      /^\d+$/.test(String(pendingAt.awemeId ?? '')) &&
+      /^\d+$/.test(String(pendingAt.root || pendingAt.cid || ''))
+    ) {
+      this.rememberDyThread({
+        awemeId: pendingAt.awemeId,
+        rootCid: pendingAt.root || pendingAt.cid,
+        at: Number(pendingAt.at) || Date.now(),
+      });
+    }
     this.store.data.autoSessions ??= {};
     this.migrateConfig();
     /**
@@ -1606,14 +1624,14 @@ export class StrollWorld {
     const cutoff = Date.now() - 3 * 86400000;
     const picked = [];
     const used = new Set();
-    const add = (awemeId, cid, root, at, loose) => {
+    const add = (awemeId, cid, root, at, loose, probe = '') => {
       const key = `${awemeId}:${root}`;
       if (!/^\d+$/.test(awemeId) || !/^\d+$/.test(root) || used.has(key)) return;
       if (!(at >= cutoff)) return;
       // 只盯最近 6 小时的楼：更早的楼里翻出来的旧留言会变成一串马后炮
       if (loose && Date.now() - at > 6 * 3600 * 1000) return;
       used.add(key);
-      picked.push({ awemeId, cid, root, at, loose });
+      picked.push({ awemeId, cid, root, at, loose, probe: String(probe ?? '').slice(0, 24) });
     };
     // 她发过的评论：只认她那条本身被回复
     for (const a of [...(this.store.data.actions ?? [])].reverse()) {
@@ -1621,7 +1639,7 @@ export class StrollWorld {
       const cid = String(a.extra?.cid ?? '');
       const awemeId = String(a.target ?? '');
       if (!/^\d+$/.test(cid) || !/^\d+$/.test(awemeId)) continue;
-      add(awemeId, cid, String(a.extra?.root ?? '') || cid, Date.parse(a.at), false);
+      add(awemeId, cid, String(a.extra?.root ?? '') || cid, Date.parse(a.at), false, a.text);
       if (picked.length >= 2) break;
     }
     /**
@@ -1632,13 +1650,76 @@ export class StrollWorld {
      * 这种楼放宽成「这层楼里有别人的新回复」，宁可多说一句也别装死。
      */
     for (const t of this.store.data.dyThreads ?? []) {
-      add(String(t.awemeId ?? ''), '', String(t.root ?? ''), Number(t.at) || 0, true);
+      add(String(t.awemeId ?? ''), '', String(t.root ?? ''), Number(t.at) || 0, true, t.probe);
       if (picked.length >= 5) break;
     }
+    /** 只给最新的一层「她参与过的楼」做 UI 兜底，避免每轮把所有楼都点开。 */
+    const uiTarget = picked.filter((p) => p.loose).sort((a, b) => b.at - a.at)[0] ?? null;
     const out = [];
-    const stats = { me: me ? 'uid' : myName ? 'name' : 'unknown', threads: picked.length, kids: 0, kept: 0, statuses: {} };
+    const stats = {
+      me: me ? 'uid' : myName ? 'name' : 'unknown',
+      threads: picked.length,
+      kids: 0,
+      kept: 0,
+      timeouts: 0,
+      ui: 0,
+      statuses: {},
+    };
+    const within = (promise, ms) => {
+      let timer = null;
+      return Promise.race([
+        promise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), ms);
+          timer.unref?.();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    };
     for (const p of picked) {
-      const kids = await this.douyin.commentReplies(p.awemeId, p.root).catch(() => []);
+      /**
+       * 单层楼最多等 15 秒。
+       *
+       * 抖音回复卡验证码时，页面里的一次 evaluate 可以一直不返回；这里没有超时，
+       * 整轮 mentionBeat 就永远停在第一层楼上，后面的 @ 和楼中楼全都收不到。
+       * 超时只跳过这一层，下一轮还会再查。
+       */
+      let kids = await within(
+        this.douyin.commentReplies(p.awemeId, p.root).catch(() => []),
+        Number(this.dyReplyReadMs) || 15000,
+      );
+      if (!kids) {
+        stats.timeouts += 1;
+        this.log?.warn?.('stroll dy replies timeout', { root: String(p.root).slice(-6) });
+        continue;
+      }
+      /**
+       * 接口看不见这层楼时，点 UI 读 DOM。
+       *
+       * 抖音会把审核中/低权重的回复藏出接口，但登录账号的页面里还看得到。
+       * 只对最新一层、最多两分钟一次，别把整个评论区翻个遍。
+       */
+      if (
+        !kids.length &&
+        p === uiTarget &&
+        typeof this.douyin.commentRepliesViaUi === 'function' &&
+        Date.now() - Number(this.dyUiAt ?? 0) > 120 * 1000
+      ) {
+        this.dyUiAt = Date.now();
+        const ui = await within(
+          this.douyin
+            .serialize(() => this.douyin.commentRepliesViaUi(p.awemeId, p.root, { probe: p.probe }))
+            .catch(() => []),
+          40000,
+        );
+        if (!ui) {
+          this.log?.warn?.('stroll dy replies ui timeout', { root: String(p.root).slice(-6) });
+        } else if (ui.length) {
+          kids = ui;
+          stats.ui += ui.length;
+        }
+      }
       stats.kids += kids.length;
       for (const k of kids) {
         const st = String(k.status ?? '?');
@@ -1681,12 +1762,29 @@ export class StrollWorld {
       const awemeId = String(x?.awemeId ?? '');
       const root = String(x?.rootCid || x?.cid || '');
       if (!/^\d+$/.test(awemeId) || !/^\d+$/.test(root)) continue;
-      if (next.some((t) => String(t?.awemeId) === awemeId && String(t?.root) === root)) continue;
-      next.unshift({ awemeId, root, at: Number(x.at) || Date.now() });
+      const probe = String(x?.textRaw ?? x?.text ?? x?.probe ?? '').slice(0, 24);
+      const hit = next.find((t) => String(t?.awemeId) === awemeId && String(t?.root) === root);
+      if (hit) {
+        // 老楼层没有搜索词：下次再收到同一条 @ 时补上，UI 兜底才找得到
+        if (probe && !hit.probe) {
+          hit.probe = probe;
+          changed = true;
+        }
+        continue;
+      }
+      next.unshift({
+        awemeId,
+        root,
+        at: Number(x.at) || Date.now(),
+        probe,
+      });
       changed = true;
     }
     if (!changed) return;
-    this.store.data.dyThreads = next.slice(0, 5);
+    // 通知接口不一定按时间给；按时间重排，别让旧 @ 把正在聊的楼挤掉
+    this.store.data.dyThreads = next
+      .sort((a, b) => (Number(b?.at) || 0) - (Number(a?.at) || 0))
+      .slice(0, 5);
     this.store.save();
   }
 
@@ -1706,6 +1804,16 @@ export class StrollWorld {
    * 没有评论 ID 的作品提及不生成回复指令。
    */
   async mentionBeat() {
+    if (this.mentionRunning) return;
+    this.mentionRunning = true;
+    try {
+      return await this.mentionBeatOnce();
+    } finally {
+      this.mentionRunning = false;
+    }
+  }
+
+  async mentionBeatOnce() {
     if (!this.running) return;
     if (this.cfg.enabled === false) return;
     const live = this.liveConfig() ?? {};
@@ -2141,7 +2249,7 @@ export class StrollWorld {
       this.addStrangerPending({ platform: 'douyin', who: s.who, text: s.preview });
     }
     const n = this.strangerPendingList().length;
-    const diag = `入口${info?.hasBox ? '有' : '无'} · 会话行 ${info?.items?.length ?? 0}`;
+    const diag = `陌生人文件夹${info?.hasBox ? '有' : '无'} · 会话行 ${info?.items?.length ?? 0}`;
     return {
       ok: true,
       pending: n,
@@ -2669,6 +2777,7 @@ export class StrollWorld {
       .strangerThreads({ owner: ownerName, groups: this.groupNames() })
       .catch(() => []);
     let source = 'folder';
+    let scanned = false;
     /**
      * 文件夹读不到时（点不开、类名换了、这个号根本没有这个文件夹），
      * 退回「入口那一行」：入口本身就写着最新一条「陌生人消息 刚刚 海底鱼：你好」。
@@ -2686,6 +2795,7 @@ export class StrollWorld {
      * 群名还没识别出来时不走这条，免得把群当成陌生人推给主人。
      */
     if (!list.length && Date.now() - Number(this.strangerListAt ?? 0) >= 10 * 1000) {
+      scanned = true;
       // 主列表要遍历每一行的 innerText，比读入口贵，10 秒一次就够
       this.strangerListAt = Date.now();
       const groups = this.groupNames();
@@ -2739,8 +2849,8 @@ export class StrollWorld {
       }
     }
     if (!list.length) {
-      // 10 分钟记一次：入口没渲染 / 文件夹打不开 / 恰好没变化，都从这条能看出来
-      if (Date.now() - Number(this.strangerEmptyLogAt ?? 0) > 10 * 60 * 1000) {
+      // 只记「整轮真的扫过」：被 10 秒节流挡住的拍不是扫描失败，记了反而像一直出错
+      if (scanned && Date.now() - Number(this.strangerEmptyLogAt ?? 0) > 10 * 60 * 1000) {
         this.strangerEmptyLogAt = Date.now();
         const info = await this.dumpStrangerDebug('scan empty');
         this.log?.info?.('stroll stranger scan empty', {
@@ -3765,14 +3875,14 @@ export class StrollWorld {
           return r;
         } catch (error) {
           const code = error?.code ?? 'ERROR';
-          if (code === 'RISK') {
+          if (code === 'RISK' || code === 'VERIFY_REQUIRED') {
             await this.push('stroll.risk', `平台风控：${error.message}。已经停手，不要重试。`, { code }, 'flush');
           }
           return JSON.stringify({
             ok: false,
             code,
             error: error?.message ?? String(error),
-            hint: code === 'RISK' ? '不要重试；等冷却结束或主人处理验证。' : undefined,
+            hint: code === 'RISK' || code === 'VERIFY_REQUIRED' ? '不要重试；等冷却结束或主人处理验证。' : undefined,
           });
         }
       },
@@ -3801,17 +3911,58 @@ export class StrollWorld {
       const off = this.platformOff(plat);
       if (off) return JSON.stringify(off);
       if (plat === 'douyin') {
-        const id = parseDouyinId(url);
-        if (!id) return JSON.stringify({ ok: false, error: '给个抖音视频链接或视频 ID。' });
-        const list = await this.douyin.commentList(id, { pages: 1 }).catch(() => null);
+        const id = await this.douyin.idOf(url);
+        if (!id) return JSON.stringify({ ok: false, error: '给个抖音视频或图文链接，或作品 ID。' });
+        const count = Math.trunc(clamp(Number(args.n) || 10, 1, 20));
+        const oneCid = String(args.cid ?? '').trim();
+        if (oneCid) {
+          if (!/^\d+$/.test(oneCid)) return JSON.stringify({ ok: false, error: 'cid 要填纯数字。' });
+          const one = await this.douyin.serialize(() => this.douyin.commentByCid(id, oneCid)).catch(() => null);
+          if (!one) {
+            return JSON.stringify({ ok: false, code: 'COMMENT_NOT_FOUND', error: '读不到这条评论（可能已删、未公开或不在前几页）。' });
+          }
+          const ownerSec = String(this.cfg.ownerDouyin ?? '');
+          const mentions = (one.extra ?? []).filter((e) => Number(e.type) === 0);
+          return JSON.stringify({
+            notice: CONTENT_NOTICE,
+            ok: true,
+            platform: 'douyin',
+            id,
+            cid: oneCid,
+            user: one.user,
+            text: one.text,
+            status: one.status,
+            root: one.root,
+            mentionCount: mentions.length,
+            mentionsOwner: ownerSec ? mentions.some((e) => String(e.sec_uid ?? '') === ownerSec) : null,
+          });
+        }
+        const root = String(args.reply_root ?? '').trim();
+        if (root && !/^[1-9]\d{0,23}$/.test(root)) {
+          return JSON.stringify({ ok: false, code: 'BAD_REPLY_ROOT', error: 'reply_root 要填一级评论的 cid。' });
+        }
+        if (root) {
+          const { items, hasMore } = await this.douyin.serialize(() => this.douyin.commentReplies(id, root, { count, direct: true }));
+          return JSON.stringify({ notice: CONTENT_NOTICE, ok: true, platform: 'douyin', id, root, items, hasMore });
+        }
+        const list = await this.douyin.serialize(async () => {
+          const page = await this.douyin.apiPage({ reason: 'comments' });
+          if (!page) return null;
+          await this.douyin.checkRisk(page, '读取评论');
+          const comments = await this.douyin.commentList(id, { pages: 1 });
+          if (!comments) await this.douyin.checkRisk(page, '读取评论');
+          return comments;
+        });
         if (!list) return JSON.stringify({ ok: false, error: '读不到抖音评论区（要登录，或者正被限流）。' });
-        const items = list.slice(0, clamp(args.n ?? 10, 1, 20)).map((c) => ({
+        const items = list.slice(0, count).map((c) => ({
           cid: c.cid,
           root: c.rootCid,
           user: c.nick,
           text: c.text || (c.images?.length ? '[图片评论]' : ''),
           like: c.digg,
           at: c.create,
+          replyCount: c.replyCount ?? 0,
+          ...(c.replyPreview?.length ? { replyPreview: c.replyPreview } : {}),
           // 图片评论：URL 也给她，同时最多挑两张真的附上去
           images: c.images ?? [],
         }));
@@ -4440,9 +4591,10 @@ export class StrollWorld {
 
     if (platform === 'douyin') {
       const result = await this.douyin.open(raw, { frames, keep });
-      this.lastOpen = { platform: 'douyin', id: result.id, title: result.title, url: result.url, at: Date.now() };
+      this.lastOpen = { platform: 'douyin', kind: result.kind, id: result.id, title: result.title, url: result.url, at: Date.now() };
       this.setPresence({
         platform: 'douyin',
+        kind: result.kind,
         id: result.id,
         title: result.title,
         author: result.author,
@@ -4453,13 +4605,14 @@ export class StrollWorld {
       });
       this.store.addViewed({
         platform: 'douyin',
+        kind: result.kind,
         id: result.id,
         title: result.title,
         author: result.author,
         dur: result.dur,
         url: result.url,
       });
-      result.window = '后台看的，没有开网页。要一起看就在面板点「一起看」。';
+      result.window = result.windowMode === 'foreground' ? '用开窗模式读取。' : '用后台模式读取。要一起看就在面板点「一起看」。';
       if (at != null) result.atNote = '抖音没有字幕，at 只对 B站视频有效；抖音想往后看要开「一起看」。';
       if (this.cfg.openTalk === true) result.followUp = '看完用一两句跟主人说说你的反应，别只复述简介。';
       this.store.markSeen(`douyin:open:${result.id}`);
@@ -4864,6 +5017,12 @@ export class StrollWorld {
       }
     }
     return this.douyin.login();
+  }
+
+  async openBackground() {
+    const off = this.platformOff('douyin');
+    if (off) return off;
+    return this.douyin.openCurrentWindow();
   }
 
   /**
@@ -7004,6 +7163,17 @@ export class StrollWorld {
           root = String(args.root ?? '').trim();
           if (!/^[1-9]\d*$/.test(parent)) return { ok: false, error: '回复要给有效的 reply_to（抖音评论 cid），不能为 0。' };
           if (root && !/^[1-9]\d*$/.test(root)) return { ok: false, error: 'root 要填主评论 cid，不能为 0。' };
+          // 自己发过的评论不能再当回复目标：网页上「回复」自己那条，评论会显示成「鱼 > 鱼」。
+          const ownCid = (this.store.data.actions ?? []).some(
+            (a) => a?.platform === 'douyin' && String(a?.extra?.cid ?? '') === parent,
+          );
+          if (ownCid) {
+            return {
+              ok: false,
+              code: 'NO_REPLY_TARGET',
+              error: 'reply_to 是鱼自己发过的评论，不是对方这条；请用对方最新留言的 cid，root 用主评论 cid。未发送。',
+            };
+          }
           if (!root) {
             const page = await this.douyin.getPage();
             await this.douyin.ensureVideo(page, target, { note: /\/note\//.test(targetRaw), quick: true });
@@ -7011,6 +7181,26 @@ export class StrollWorld {
             root = String(found?.rootCid ?? '');
             if (!/^[1-9]\d*$/.test(root)) {
               return { ok: false, code: 'NO_REPLY_TARGET', error: '无法确认这条抖音评论属于哪层楼；请从通知或评论区取得主评论 cid 后传 root，不会改发新评论。' };
+            }
+          }
+          if (root && root === parent) {
+            const found = await this.douyin.commentStatus(target, parent).catch(() => null);
+            const trueRoot = String(found?.rootCid ?? '');
+            if (/^[1-9]\d*$/.test(trueRoot) && trueRoot !== parent) {
+              let selfUid = String(this.douyin.selfUid ?? '');
+              if (!selfUid) {
+                await this.douyin.sessionAlive({ force: true }).catch(() => null);
+                selfUid = String(this.douyin.selfUid ?? '');
+              }
+              if (selfUid && String(found?.uid ?? '') === selfUid) {
+                return {
+                  ok: false,
+                  code: 'NO_REPLY_TARGET',
+                  error: 'reply_to 指向你自己的楼中楼回复，不是对方那条；请用对方最新留言的 cid，root 用主评论 cid。未发送。',
+                };
+              }
+              root = trueRoot;
+              this.log?.info?.('stroll dy reply root corrected', { given: parent, root: trueRoot });
             }
           }
         }
@@ -7614,6 +7804,16 @@ export class StrollWorld {
             (!/^[1-9]\d*$/.test(String(plan.root ?? '')) || !/^[1-9]\d*$/.test(String(plan.parent ?? '')))) {
           return { ok: false, code: 'BAD_REPLY_TARGET', error: '抖音回复缺少有效的主评论或被回复评论 ID，请重新取得回复目标。' };
         }
+        /**
+         * 回复发出去之前先记住这层楼。
+         *
+         * 抖音回复撞验证码/丢回执时拿不到 cid，甚至会被判成「未确认」；
+         * 只靠 actions 里的 cid 会让这层楼永远进不了监控，主人接着说话她收不到。
+         */
+        if (platform === 'douyin' && action === 'reply') {
+          // 主楼被平台藏掉时，UI 兜底还能靠她自己的回复正文找到这层楼
+          this.rememberDyThread({ awemeId: target, rootCid: plan.root, at: Date.now(), probe: plan.text });
+        }
         result = platform === 'bilibili'
           ? await this.bili.comment({
               bvid: plan.kind === 'video' || !plan.kind ? target : '',
@@ -7697,6 +7897,26 @@ export class StrollWorld {
                 : await this.douyinDmFast(target, text);
       } else {
         return { ok: false, code: 'UNKNOWN_ACTION', error: '不认识的动作。' };
+      }
+
+      /**
+       * 抖音评论回执只有 status：1=公开，2=仅自己可见，7=审核中。
+       * 统一成 visibility，回执、异常和额度判断才不会把「被压」当成功。
+       */
+      if (
+        platform === 'douyin' &&
+        (action === 'comment' || action === 'reply') &&
+        result &&
+        typeof result === 'object' &&
+        !result.visibility &&
+        result.status != null
+      ) {
+        const st = Number(result.status);
+        result = {
+          ...result,
+          visible: st === 1 ? true : st === 2 || st === 7 ? false : result.visible,
+          visibility: st === 1 ? 'public' : st === 2 || st === 7 ? 'hidden' : 'unknown',
+        };
       }
 
       /**
@@ -7832,9 +8052,9 @@ export class StrollWorld {
       return receipt;
     } catch (error) {
       const code = error?.code ?? 'ERROR';
-      const uncertain = code === 'REPLY_NOT_CONFIRMED';
+      const uncertain = code === 'REPLY_NOT_CONFIRMED' || (platform === 'douyin' && action === 'comment' && code === 'VERIFY_REQUIRED');
       this.noteAnomaly(`${ACTION_NAMES?.[action] ?? action} ${uncertain ? '未确认' : '失败'}：${error?.message ?? String(error)}`, { kind: code });
-      if (code === 'RISK') {
+      if (code === 'RISK' || code === 'VERIFY_REQUIRED') {
         await this.push('stroll.risk', `平台风控：${error.message}。已经停手，不要重试。`, { code, action, platform }, 'flush');
       } else if (source === 'operator') {
         /**
@@ -8636,6 +8856,7 @@ export class StrollWorld {
         return { ok: true, items, sig: items.map((x) => x.id).join(',') };
       }
       if (method === 'usage_detail') return this.usageDetail(String(args[0] ?? ''));
+      if (method === 'comment_thread') return await this.douyinThread(args[0], args[1], args[2]);
       if (method === 'timeline') return { ok: true, items: this.timelineItems(args[0]), total: this.store.data.actions.length };
       if (method === 'set_ramp') {
         const on = args[0] !== false && args[0] !== 'false';
@@ -8679,6 +8900,7 @@ export class StrollWorld {
       }
       if (method === 'quick_follow') return await this.quickAct('follow', '', String(args[0] ?? ''));
       if (method === 'login') return await this.login(args[0]);
+      if (method === 'open_background') return await this.openBackground();
       if (method === 'dm_me') {
         // 主人自己点的「B站私信我」：不发公开内容、不占额度，就是验证链路通不通
         const text = String(args[0] ?? '').trim() || '在的，看到这条就说明私信通了。';
@@ -8881,7 +9103,52 @@ export class StrollWorld {
       result: entry.result ?? 'ok',
       at: entry.at,
       url: actionUrl(entry),
+      cid: entry.extra?.cid ?? '',
+      root: entry.extra?.root ?? '',
     };
+  }
+
+  /** 面板点开某条抖音评论时，读这层楼下面的回复（不跳浏览器）。 */
+  async douyinThread(awemeId, cid, root = '') {
+    const off = this.platformOff('douyin');
+    if (off) return off;
+    const id = String(awemeId ?? '').trim();
+    const first = String(cid ?? '').trim();
+    const alt = String(root ?? '').trim();
+    if (!/^\d+$/.test(id) || !/^\d+$/.test(first)) return { ok: false, error: '这条记录没有可查的评论 id。' };
+    const read = (target) =>
+      this.douyin.serialize(() => this.douyin.commentReplies(id, target, { count: 20, direct: true }));
+    const shape = (items) =>
+      (items ?? []).map((k) => ({
+        cid: String(k.cid ?? ''),
+        user: String(k.user ?? ''),
+        text: String(k.text ?? ''),
+        at: Number(k.at ?? 0),
+        to: String(k.to ?? ''),
+      }));
+    let error;
+    try {
+      const { items } = await read(first);
+      return { ok: true, root: first, items: shape(items) };
+    } catch (e) {
+      error = e;
+    }
+    if (alt && alt !== first && error?.code === 'REPLY_ROOT_NOT_FOUND') {
+      try {
+        const { items } = await read(alt);
+        return { ok: true, root: alt, items: shape(items) };
+      } catch (e) {
+        error = e;
+      }
+    }
+    // 接口把这层楼藏了：面板也走一次 UI 读 DOM，能点开就先让人看到
+    for (const target of [alt, first].filter((x) => x && /^\d+$/.test(x))) {
+      const ui = await this.douyin
+        .serialize(() => this.douyin.commentRepliesViaUi(id, target))
+        .catch(() => []);
+      if (ui.length) return { ok: true, root: target, items: shape(ui), via: 'ui' };
+    }
+    return { ok: false, code: error?.code ?? 'COMMENTS_UNAVAILABLE', error: error?.message ?? String(error) };
   }
 
   /** 今天某个额度项下具体做了什么：评论原文、点赞/稍后再看的视频名、关注了谁。 */

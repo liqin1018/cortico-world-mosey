@@ -12,6 +12,9 @@ import crypto from 'node:crypto';
 export const STICKER_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_ITEMS = 800;
 
+/** Windows 上目标文件被杀毒/索引器短暂占用时 rename 会报 EPERM/EBUSY，等一下再试。 */
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 /** 从文件头猜扩展名：抖音表情有 png / webp / gif，存错后缀发出去会失败。 */
 export function extOfBuffer(buf) {
   if (!buf || buf.length < 12) return '';
@@ -70,13 +73,26 @@ export class StickerBook {
     try {
       fs.mkdirSync(this.indexDir, { recursive: true });
       fs.writeFileSync(tmp, JSON.stringify(this.data, null, 1), { flag: 'wx' });
-      fs.renameSync(tmp, this.file);
-      return true;
     } catch (error) {
       try { fs.unlinkSync(tmp); } catch {}
       this.log.warn?.(`表情库索引存不下来：${error?.message ?? error}`);
       return false;
     }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fs.renameSync(tmp, this.file);
+        return true;
+      } catch (error) {
+        const retryable = ['EPERM', 'EBUSY', 'EACCES'].includes(error?.code);
+        if (!retryable || attempt === 2) {
+          try { fs.unlinkSync(tmp); } catch {}
+          this.log.warn?.(`表情库索引存不下来：${error?.message ?? error}`);
+          return false;
+        }
+        sleepSync(20 * (attempt + 1));
+      }
+    }
+    return false;
   }
 
   get(id) {

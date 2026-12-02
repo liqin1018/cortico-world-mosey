@@ -62,6 +62,14 @@
             "maximum": 20,
             "description": "要几条，默认 6。"
           },
+          "reply_root": {
+            "type": "string",
+            "description": "抖音 comments 用：填一级评论的 cid，只读这一楼的回复（最多 n 条）；不填则看一级评论、回复总数和预览。"
+          },
+          "cid": {
+            "type": "string",
+            "description": "抖音 comments 用：填一条评论的 cid，只查这一条的原文和 @ 对象（确认有没有真 @ 到人）。"
+          },
           "days": {
             "type": "integer",
             "minimum": 1,

@@ -134,6 +134,8 @@ export const DEFAULTS = {
   keepWindowSeconds: 90,
   /** 默认后台逛（headless）。只有扫码登录和「一起看」才开窗。 */
   background: true,
+  /** 抖音浏览器默认直连，不走系统代理（海外需要代理访问抖音时可在面板关掉）。 */
+  douyinDirect: true,
   /** 一起看：多久读一次页面（秒）。 */
   watchPollSec: 15,
   /** 一起看：至少隔多久才主动说一句（秒）。 */
@@ -224,6 +226,11 @@ const BASIC = {
         title: '后台逛（不弹网页）',
         description: '默认开后：全在后台读。只有扫码登录、一起看、发抖音图文会开窗，用完自己关。',
         'x-hot': true,
+      },
+      [P + 'douyinDirect']: {
+        type: 'boolean',
+        title: '抖音浏览器直连',
+        description: '默认直连，不走系统代理。开着代理访问抖音会被判成异常网络，导致验证码和评论审核；只有海外必须用代理时才关掉。',
       },
       [P + 'approval']: {
         type: 'string',
@@ -1171,6 +1178,7 @@ export const POLICY_FIELDS = {
   creatorAutoProbe: { type: 'boolean' },
   keepWindowSeconds: { type: 'int', min: 0, max: 600 },
   background: { type: 'boolean' },
+  douyinDirect: { type: 'boolean' },
   watchSpeakSec: { type: 'int', min: 20, max: 600 },
   watchPollSec: { type: 'int', min: 5, max: 120 },
   dmWatch: { type: 'boolean' },

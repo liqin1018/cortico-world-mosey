@@ -79,9 +79,9 @@ node scripts/deploy-local.mjs   # 通过验证、升版写日志后默认执行�
 读日志时注意：`worlds.fatfish: DSH bridge: connect ECONNREFUSED`、`core.store: 事件分片有损坏`、
 `stroll digest today` 每秒刷屏 —— 这些是宿主噪音，不是插件的 bug。
 
-## 5. 当前状态（2026-11-27）
+## 5. 当前状态（2026-12-02）
 
-- 本地版本：`2.13.4`；HEAD 以 `git log -1 --oneline` 为准。
+- 本地版本：`3.0.0`；HEAD 以 `git log -1 --oneline` 为准。
 - 工作区已有既有未提交修复和本次代码/文档改动，**以 `git status -sb` 为准**。
 - 线上版本发布前另行核对，不要沿用旧文档里的版本号。
 - 这台机器上真正可用的模型只有 `cn:deepseek-v4.1-flash`，其他模型在网关里全是 100% 失败。
@@ -105,7 +105,7 @@ node scripts/deploy-local.mjs   # 通过验证、升版写日志后默认执行�
 3. `core.log`：搜 `stroll draft expired`、`stroll draft expired push`、`stroll account health`。
 4. 确认当前实际部署/加载的版本，再判断代码是否已经生效。
 
-### 历史专项：抖音楼中楼续聊（未完成真机验证）
+### 历史专项：抖音楼中楼续聊（读取已真机验证，自动推送待验证）
 
 > 这条不是当前主线，保留供追溯；完整交接见 [`../docs/handoff-2026-11-22.md`](../docs/handoff-2026-11-22.md)。
 
@@ -121,8 +121,13 @@ node scripts/deploy-local.mjs   # 通过验证、升版写日志后默认执行�
    → 已加：`if (!cid)` 反查 + `commentReplies()` 按正文找回自己刚发的那句（`via: 'api-verify'`）
 4. **查的时候页面在导航**：`page.evaluate` 抛 `Execution context was destroyed`，被 catch 成空数组。
    → 已加：等 800ms 重试一次，日志 `stroll dy replies retry`
+5. **一层楼卡住拖死整轮**：`page.evaluate` 没有超时，验证码把页面冻住时 `mentionBeat` 永远停在第一层楼。
+   → 已加：单层 15 秒超时（`stroll dy replies timeout`）；回复发起时先登记楼层，回执丢失也不会漏掉这层楼的后续轮询。
+6. **接口把这层楼藏了**：`found:false` / `reply_api_empty` 时接口永远读不到，但登录账号的页面里还在。
+   → 已加：UI 兜底（`stroll dy replies ui`）：只对最新一层、两分钟最多一次，点开评论区找主评论并展开回复；有可见登录/验证窗时不动页面。
 
-**还没解决**：以上四处都没经过真机验证。若回到这条历史专项，先看这行日志判断走到哪了：
+**验证进度**：读取路径已真机验证（测试回复能读到 cid、回复人和对象）；前四层不再算「全未验证」，第 5/6 层等这次真机复测。
+**还没解决**：后台轮询主动发现新回复并推送的完整闭环还没验证通过。若回到这条历史专项，先看这行日志判断走到哪了：
 
 ```
 [stroll] stroll dy replies api { http, root, found, total, n, kind, via }
@@ -136,8 +141,9 @@ node scripts/deploy-local.mjs   # 通过验证、升版写日志后默认执行�
   约 150 行。这是该历史专项的下一步，不是当前 B站审批主线。
 
 **另一个已知阻塞**：抖音会弹人机验证（`captcha/v2`），日志会写
-`抖音要验证…得主人在手机上过一下验证码`。验证码没过时任何自动化都会卡 4 分钟然后失败 ——
-这不是代码问题，先让人类在面板「登录抖音」里手动过掉。
+`stroll douyin risk detected`。命中后 `riskPageUrl` 会记住具体页面，面板显示「处理验证」，
+点它用有头窗口打开同一个页面；验证窗口可手动收起，验证消失后自动回后台。验证码没过时
+任何自动化都会卡 4 分钟然后失败，这不是代码问题。
 
 ## 6. 容易踩的坑
 

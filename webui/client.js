@@ -566,8 +566,10 @@ export default {
         const dyResolve = button('绑定这个号', () => bindPendingDouyin(), 'ghost xs');
         dyResolve.style.display = 'none';
         const dyOut = button('退出登录', () => logoutAccount('douyin'), 'ghost xs');
+        const dyView = button('打开后台页', () => openBackground(), 'ghost xs');
+        dyView.title = '把桌宠当前的后台抖音页面打开成可见窗口；如果后台弹了验证，就在这里处理。';
         const dyActions = el('div', undefined, 'stroll-account-actions');
-        dyActions.append(dyOut, dyResolve, dyBind, dyBtn);
+        dyActions.append(dyOut, dyResolve, dyBind, dyView, dyBtn);
         dyTile.append(dyAvatar, dyBody, dyActions);
 
         accounts.append(biliTile, dyTile);
@@ -1157,15 +1159,29 @@ export default {
           biliBtn.disabled = biliOff;
           biliOut.style.display = bili.loggedIn ? '' : 'none';
           dyName.textContent = dy.loggedIn || dyOff ? '抖音' : '抖音（未登录）';
-          dySub.textContent = dyOff ? '已停用 · 登录态保留' : dy.loggedIn
-            ? dy.running
-              ? dy.headless
-                ? '已登录 · 后台运行'
-                : '已登录 · 窗口开着'
-              : '已登录 · 后台待命'
-            : '未登录：扫码 / 过验证';
-          dyBtn.textContent = dy.loggedIn ? '重新登录' : '登录 / 验证';
+          dySub.textContent = dyOff ? '已停用 · 登录态保留' : dy.needsVerify
+            ? '后台页面要验证 · 点右侧按钮'
+            : dy.loggedIn
+              ? dy.running
+                ? dy.headless
+                  ? '已登录 · 后台运行'
+                  : '已登录 · 窗口开着'
+                : '已登录 · 后台待命'
+              : '未登录：扫码 / 过验证';
+          dyBtn.textContent = dy.needsVerify
+            ? dy.verifyWindowOpen ? '收起验证窗' : '处理验证'
+            : dy.loggedIn ? '重新登录' : '登录 / 验证';
+          dyBtn.title = dy.verifyWindowOpen
+            ? '收起验证窗口，后台任务恢复'
+            : dy.needsVerify
+              ? `打开后台命中的验证页：${dy.verifyUrl || '当前抖音页面'}`
+              : '打开抖音登录 / 验证窗口';
           dyBtn.disabled = dyOff;
+          dyView.style.display = !dyOff && dy.loggedIn && !dy.needsVerify ? '' : 'none';
+          dyView.textContent = dy.verifyWindowOpen ? '收起后台页' : '打开后台页';
+          dyView.title = dy.verifyWindowOpen
+            ? '收起当前可见的后台窗口，恢复后台运行'
+            : '把桌宠当前的后台抖音页面打开成可见窗口；如果后台弹了验证，就在这里处理。';
           dyOut.style.display = dy.loggedIn ? '' : 'none';
           // 填了抖音号/链接还没解析时，优先给「绑定这个号」；已绑才给「查登录号」
           const pending = s.owner?.douyinPending === true;
@@ -1623,14 +1639,71 @@ export default {
             row.append(line);
           }
 
+          const dyThread =
+            item.platform === 'douyin' &&
+            (item.action === 'comment' || item.action === 'reply') &&
+            /^\d+$/.test(String(item.cid ?? '')) &&
+            /^\d+$/.test(String(item.target ?? ''));
           if (item.url) {
-            row.title = '在你的浏览器里打开';
             const go = el('span', undefined, 'stroll-detail-go');
             go.append(icon('link', 11));
             row.append(go);
-            row.addEventListener('click', () => openExternal(item.url, where || '这一条'));
+            if (dyThread) {
+              row.title = '在面板里看这层楼的回复';
+              row.addEventListener('click', () => openDyThread(item));
+              go.title = '在浏览器里打开视频';
+              go.addEventListener('click', (event) => {
+                event.stopPropagation();
+                openExternal(item.url, where || '这一条');
+              });
+            } else {
+              row.title = '在你的浏览器里打开';
+              row.addEventListener('click', () => openExternal(item.url, where || '这一条'));
+            }
           }
           return row;
+        }
+
+        async function openDyThread(item) {
+          openSheet({
+            title: '这层楼的回复',
+            hint: '正在读…',
+            render: (body) => body.append(el('p', '正在读这层楼的回复…', 'stroll-muted')),
+          });
+          let data = null;
+          try {
+            data = await ctx.invoke('comment_thread', [item.target, item.cid, item.root]);
+          } catch (error) {
+            data = { ok: false, error: error.message || String(error) };
+          }
+          const items = Array.isArray(data?.items) ? data.items : [];
+          const mine = item.text ? `她那条：${cut(item.text, 40)}` : '';
+          openSheet({
+            title: '这层楼的回复',
+            hint: data?.ok === false ? data.error || '读不到' : `${items.length} 条回复`,
+            render: (body) => {
+              if (mine) body.append(el('p', mine, 'stroll-muted'));
+              if (!items.length) {
+                const empty = el('div', undefined, 'stroll-empty soft');
+                empty.append(
+                  el('strong', data?.ok === false ? '这层楼暂时读不到' : '这层楼还没有回复'),
+                  el('span', data?.ok === false ? data.error || '' : '等有人回了再看。'),
+                );
+                body.append(empty);
+                return;
+              }
+              const list = el('div', undefined, 'stroll-detail-list');
+              for (const k of items) {
+                const line = el('div', undefined, 'stroll-detail');
+                const head = el('div', undefined, 'stroll-detail-head');
+                head.append(el('span', k.user || '有人', 'stroll-detail-kind'));
+                head.append(el('span', actionTime(k.at), 'stroll-detail-time'));
+                line.append(head, el('p', k.text || '', 'stroll-detail-text'));
+                list.append(line);
+              }
+              body.append(list);
+            },
+          });
         }
 
         function renderDetailList(body, items, emptyTitle, emptyHint) {
@@ -2770,6 +2843,17 @@ export default {
               result?.message || (result?.ok ? '窗口开了，去登录吧。' : result?.error || '没成功'),
               result?.ok === false,
             );
+            await refresh();
+          } catch (error) {
+            msgSet(error.message || String(error), true);
+          }
+        }
+
+        async function openBackground() {
+          msgSet('正在打开后台页…');
+          try {
+            const result = await ctx.invoke('open_background');
+            msgSet(result?.message || (result?.ok ? '后台页已打开。' : result?.error || '没成功'), result?.ok === false);
             await refresh();
           } catch (error) {
             msgSet(error.message || String(error), true);

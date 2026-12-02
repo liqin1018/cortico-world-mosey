@@ -1707,6 +1707,7 @@ export class Bilibili {
     return {
       top: data.root ? toComment(data.root) : null,
       items,
+      count: count == null ? null : Number(count),
       more: count == null ? items.length >= size : Number(count) > page * size,
     };
   }
@@ -1727,17 +1728,47 @@ export class Bilibili {
       return hits.size === 1 ? hits.values().next().value : null;
     }
     const hits = new Set();
-    // shortcut: 最多查 10 页，超过即不确认；需要覆盖更深的楼时改用按评论 ID 定位的接口。
-    for (let page = 1; page <= 10; page++) {
-      const { top, items, more } = await this.replyChildren(type, oid, root, page);
+    const pages = new Set();
+    /**
+     * shortcut: 深楼只覆盖「第 1 页 + 最后 3 页 + 前 10 页」，中间仍不确认；
+     * 新回复通常在楼尾，这样不用为了确认一条回复把几十页全拉一遍。
+     * 真要覆盖中间，需要按评论 ID 定位的接口。
+     */
+    const take = async (page) => {
+      pages.add(page);
+      const { top, items, more, count } = await this.replyChildren(type, oid, root, page);
       if (page === 1 && top?.rpid === root && matches(top)) hits.add(root);
       for (const reply of items) {
         if (reply.root === root && matches(reply)) hits.add(reply.rpid);
       }
+      return { more, count: Number(count) || 0 };
+    };
+    const settled = (more) => {
       if (hits.size > 1) return null;
-      if ((!notice && hits.size === 1) || !more) {
-        return hits.size === 1 ? { root, parent: hits.values().next().value } : null;
+      if (!more) return hits.size === 1 ? { root, parent: hits.values().next().value } : null;
+      if (!notice && hits.size === 1) return { root, parent: hits.values().next().value };
+      return undefined;
+    };
+    const first = await take(1);
+    let done = settled(first.more);
+    if (done !== undefined) return done;
+    const last = first.count > 0 ? Math.ceil(first.count / 20) : 1;
+    for (const page of [last, last - 1, last - 2]) {
+      if (page <= 1 || pages.has(page)) continue;
+      let tail;
+      try {
+        tail = await take(page);
+      } catch {
+        break;
       }
+      done = settled(tail.more);
+      if (done !== undefined) return done;
+    }
+    for (let page = 2; page <= 10; page++) {
+      if (pages.has(page)) continue;
+      const { more } = await take(page);
+      done = settled(more);
+      if (done !== undefined) return done;
     }
     return null;
   }

@@ -20,6 +20,8 @@ export const TOOL_DECLS = [
         id: { type: 'string', description: 'BV 号、av 号、动态 ID、cv 号或抖音视频 ID（open 用）。' },
         query: { type: 'string', description: '搜索词（search 用）；stickers 用它按名字/标签筛。' },
         n: { type: 'integer', minimum: 1, maximum: 20, description: '要几条，默认 6。' },
+        reply_root: { type: 'string', description: '抖音 comments 用：填一级评论的 cid，只读这一楼的回复（最多 n 条）；不填则看一级评论、回复总数和预览。' },
+        cid: { type: 'string', description: '抖音 comments 用：填一条评论的 cid，只查这一条的原文和 @ 对象（确认有没有真 @ 到人）。' },
         days: { type: 'integer', minimum: 1, maximum: 30, description: 'weekly 看最近几天，默认 7。' },
         book: { type: 'string', description: 'read 用：书名（不带后缀也行）；不填就接着上次那本。' },
         chars: { type: 'integer', minimum: 200, maximum: 2000, description: 'read 一次读多少字，默认 900。' },
@@ -157,7 +159,7 @@ export function activeToolDecls({ bilibili, douyin }) {
   const action = (values) => ({ type: 'string', enum: values, description: '要执行的动作。' });
   if (!platform) return [select(read, '本地工具：books 看书库、read 读一段、note 记摘抄、weekly 看周报、history 查历史、images 查本地图片。', {
     action: action(LOCAL_READ_ACTIONS),
-  }, ['platform', 'url', 'id', 'query', 'tag', 'frames', 'hd', 'at', 'watch_action'])];
+  }, ['platform', 'url', 'id', 'query', 'tag', 'frames', 'hd', 'at', 'watch_action', 'reply_root', 'cid'])];
   const without = bilibili ? DY_READ_ACTIONS : BILI_READ_ACTIONS;
   return [
     select(read, `${label}：brief 看候选和收件箱，status 查登录和额度，feed 刷候选，following 看关注流，open 看作品，comments 看评论，inbox 看通知和私信，watch 陪看，login 打开登录窗。${bilibili ? 'search 搜索，视频可读字幕和弹幕。' : 'groups 查会话，join_group 通过邀请加入群，stickers 查表情库；发布图文可用创作者中心登录和 creator_probe。'} history/weekly 查本地记录，books/read/note 读书和记摘抄，images 查图片，test_image 测图片工坊。`, {
@@ -168,7 +170,7 @@ export function activeToolDecls({ bilibili, douyin }) {
       query: { type: 'string', description: douyin ? '查找表情时用的关键词。' : '搜索词。' },
       frames: { type: 'integer', minimum: 0, maximum: 9, description: 'open 用：抽几帧画面；0 为不抽帧。' },
       watch_action: { ...read.parameters.properties.watch_action, description: 'start 开始陪看；stop 结束；mark 看这里；status 查进度。' },
-    }, bilibili ? ['tag'] : ['at', 'hd']),
+    }, bilibili ? ['tag', 'reply_root', 'cid'] : ['at', 'hd']),
     select(write, `${label}：点赞、关注、评论、回复、发动态、私信。${bilibili ? 'save 加入稍后再看；reply_notice_id 用于回复评论通知。' : '支持发图、发/收藏表情和给表情改名；群消息用 dm。'} 公开动作默认生成待审批草稿，未批准不会发送；不要自己批准。`, {
       action: action(write.parameters.properties.action.enum.filter((name) => bilibili ? !DY_WRITE_ACTIONS.includes(name) : name !== 'save')),
       platform: { type: 'string', enum: [platform] },

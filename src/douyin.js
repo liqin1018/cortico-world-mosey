@@ -13,6 +13,7 @@ export function stripRowTime(name) {
 }
 
 const ORIGIN = 'https://www.douyin.com';
+const RISK_PAGE_TTL = 30 * 60 * 1000;
 
 /** 抖音主页 id（sec_uid）：MS4w 开头，后面是字母数字和 _ - 。 */
 export const SEC_UID_RE = /MS4w[A-Za-z0-9_-]{10,200}/;
@@ -127,13 +128,26 @@ const metaScript = String.raw`(() => {
   };
 })()`;
 
-const seekScript = (t) => String.raw`(() => {
-  const t = ${t};
-  const video = document.querySelector('video');
-  if (!video || !isFinite(video.duration)) return false;
-  video.currentTime = Math.min(t, Math.max(0.5, video.duration - 1));
+const openPlayer = String.raw`(() => {
+  return Array.from(document.querySelectorAll('video')).find((video) => {
+    const rect = video.getBoundingClientRect();
+    return rect.width >= 120 && rect.height >= 90 && rect.bottom > 0 && rect.top < innerHeight;
+  });
+})()`;
+
+const videoReady = (at = null) => String.raw`(() => {
+  const video = ${openPlayer};
+  if (!video || !Number.isFinite(video.duration) || video.duration <= 0 || video.readyState < 2) return false;
+  const at = ${at};
+  return at === null || (!video.seeking && Math.abs(video.currentTime - at) < 0.5);
+})()`;
+
+const seekScript = (at) => String.raw`(() => {
+  const video = ${openPlayer};
+  if (!video) return -1;
   video.pause();
-  return true;
+  video.currentTime = ${at};
+  return Array.from(document.querySelectorAll('video')).indexOf(video);
 })()`;
 
 const stateScript = String.raw`(() => {
@@ -159,6 +173,17 @@ const watchPlayer = String.raw`(() => {
   // 抖音会预加载下一条，页面里可能同时有两个 video：优先「可见且没暂停」的那个，
   // 不然读到的可能是上一条的进度（一起刷时尤其明显）
   return videos.find((video) => visible(video) && !video.paused) || videos.find(visible) || videos[0] || null;
+})()`;
+
+const noteScript = String.raw`(() => {
+  const info = document.querySelector('[data-e2e="detail-video-info"], [data-e2e="video-desc"]');
+  const gallery = document.querySelector('[data-e2e="player-container"]');
+  const counter = [gallery?.innerText, info?.innerText].filter(Boolean).join('\n').split('\n')
+    .map((line) => /^(\d+)\s*\/\s*(\d+)$/.exec(line.trim())).find(Boolean);
+  const clean = (text) => String(text || '').split('\n').map((line) => line.trim())
+    .filter((line) => line && !/^\d+\s*\/\s*\d+$/.test(line)).join(' ');
+  const description = clean(info?.innerText) || clean(document.querySelector('meta[property="og:description"]')?.content);
+  return { description, currentImage: counter ? Number(counter[1]) : null, imageCount: counter ? Number(counter[2]) : null };
 })()`;
 
 const watchScript = String.raw`(() => {
@@ -276,15 +301,17 @@ async function bodyFlags(page) {
         return r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
       };
       let hit = '';
+      let frameSrc = '';
       // 整页被跳到验证页
-      if (/\/verify|captcha/i.test(location.href)) hit = `url:${location.href.slice(0, 80)}`;
+      if (/\/verify|captcha/i.test(location.pathname)) hit = '验证页';
       // 验证码 iframe：必须真的显示出来，抖音会常驻一个 0×0 的隐藏验证 iframe
       if (!hit) {
         for (const f of Array.from(document.querySelectorAll('iframe'))) {
           const src = String(f.getAttribute('src') || '');
           if (!/captcha|verify/i.test(src)) continue;
           if (!visible(f, 160, 80)) continue;
-          hit = `iframe:${src.slice(0, 70)}`;
+          hit = 'captcha iframe';
+          frameSrc = String(f.src || src);
           break;
         }
       }
@@ -320,10 +347,10 @@ async function bodyFlags(page) {
         break;
       }
       // 分清「要验证码」和「只是限流」：主人看到的说法完全不一样
-      const kind = !hit ? '' : /完成验证|安全验证|短信验证码|为确保是本人操作|身份验证|captcha|verify/i.test(hit) ? 'verify' : 'rate';
-      return { risk: !!hit, verify: kind === 'verify', login, hit, kind };
+      const kind = !hit ? '' : /验证|为确保是本人操作|captcha/i.test(hit) ? 'verify' : 'rate';
+      return { risk: !!hit, verify: kind === 'verify', login, hit, kind, frameSrc };
     })
-    .catch(() => ({ risk: false, verify: false, login: false, hit: '', kind: '' }));
+    .catch(() => ({ risk: false, verify: false, login: false, hit: '', kind: '', frameSrc: '' }));
 }
 
 /**
@@ -643,6 +670,11 @@ export class DouyinBrowser {
     this.page = null;
     /** 登录窗单独开一个标签页：和主页面共用的话，会被私信/群监听导航到抖音去 */
     this.loginPage = null;
+    /** 最近一次在后台页面命中的验证页；面板点「处理验证」时打开它，而不是重新去 /jingxuan。 */
+    this.riskPageUrl = '';
+    this.riskAt = 0;
+    this.riskFrameSrc = '';
+    this.riskPoller = null;
     this.queue = Promise.resolve();
     this.closeTimer = null;
     this.holdOpen = false;
@@ -786,6 +818,11 @@ export class DouyinBrowser {
     }
   }
 
+  /** 抖音浏览器默认强制直连；海外用户可在设置里关掉，改用系统代理。 */
+  proxyArgs() {
+    return this.cfg?.douyinDirect === false ? [] : ['--no-proxy-server'];
+  }
+
   async launch({ headless = this.cfg.background !== false, force = false, skipSave = false, platform = 'douyin' } = {}) {
     this.assertPlatformOn(platform);
     if (this.context && !force && this.headless === headless) return this.context;
@@ -820,6 +857,14 @@ export class DouyinBrowser {
            * 这个 flag 让浏览器直接按默认拒绝，不弹窗。
            */
           '--deny-permission-prompts',
+          /**
+           * 默认强制直连，不走系统代理。
+           *
+           * 2026-11-30：抖音验证码报 [5014][502]「网络环境较差」，评论也全进审核（状态 7）。
+           * 系统开着 Clash（127.0.0.1:7897）时 Chromium 默认走它，抖音把出口 IP 判成代理/机房。
+           * 抖音是国内站，直连才是正常路径；海外用户可在设置里关掉 `douyinDirect` 改用代理。
+           */
+          ...this.proxyArgs(),
         ],
       };
       let context;
@@ -828,12 +873,17 @@ export class DouyinBrowser {
       // 换一个浏览器读同一个 profile 会「没登录」——所以探针/调试要认准当初建库那个。
       const launchOnce = async () => {
         this.assertPlatformOn(platform);
+        const channel = this.channel ?? 'msedge';
         try {
-          return await chromium.launchPersistentContext(this.profileDir, { ...options, channel: this.channel ?? 'msedge' });
+          const opened = await chromium.launchPersistentContext(this.profileDir, { ...options, channel });
+          this.launchedChannel = channel;
+          return opened;
         } catch (error) {
           if (this.channel) throw error;
           this.assertPlatformOn(platform);
-          return await chromium.launchPersistentContext(this.profileDir, { ...options, channel: 'chrome' });
+          const opened = await chromium.launchPersistentContext(this.profileDir, { ...options, channel: 'chrome' });
+          this.launchedChannel = 'chrome';
+          return opened;
         }
       };
       try {
@@ -911,7 +961,14 @@ export class DouyinBrowser {
      * 现在入口就拦，队列能瞬间清空，登录不用排在十几条后台任务后面（2026-11-13 反馈：等了一分钟）。
      */
     if (this.holdOpen && !forLogin) {
-      throw new DouyinError('BUSY_WINDOW', '登录窗开着，先扫码或关掉它');
+      if (this.loginPage?.isClosed()) {
+        // 主人点了窗口右上角关闭：close 事件偶尔收不到，入口再兜一次
+        this.holdOpen = false;
+        this.loginPage = null;
+        this.log?.info?.('stroll dy holdOpen stale', { reason: 'getPage' });
+      } else {
+        throw new DouyinError('BUSY_WINDOW', '登录窗开着，先扫码或关掉它');
+      }
     }
     // 沿用当前的窗口模式：开着的登录窗不能被一次隐式 launch 关掉重开
     const context = await this.launch({ headless: this.headless ?? (this.cfg.background !== false), platform });
@@ -944,7 +1001,24 @@ export class DouyinBrowser {
    * source='read'：只是读页面时看到风控提示（导航、翻页）——不记动作、不续期退避。
    * source='write'：点发送/点赞之后被挡，这种才算「她真的被拦住了」。
    */
-  riskError(f, where = '操作', { source = 'write' } = {}) {
+  logRisk(f, where, source, page) {
+    const pageUrl = page?.url?.() ?? '';
+    if ((f?.kind === 'verify' || f?.verify) && /^https:\/\/www\.douyin\.com\//i.test(pageUrl)) {
+      this.riskPageUrl = pageUrl;
+      this.riskAt = Date.now();
+      this.riskFrameSrc = String(f?.frameSrc || '');
+    }
+    const pathname = pageUrl.split(/[?#]/, 1)[0]
+      .match(/^https:\/\/www\.douyin\.com(\/(?:video\/\d+|note\/\d+|jingxuan|follow|verify|chat)?)$/)?.[1];
+    this.log?.warn?.('stroll douyin risk detected', {
+      stage: where, source, kind: f?.kind, hint: String(f?.hit || '页面提示').split('@')[0].slice(0, 60),
+      mode: this.headless === false ? 'foreground' : this.headless === true ? 'background' : 'unknown',
+      channel: this.launchedChannel ?? 'unknown', path: pathname ?? 'other', login: this.sessionOk ?? null,
+    });
+  }
+
+  riskError(f, where = '操作', { source = 'write', page = this.page } = {}) {
+    this.logRisk(f, where, source, page);
     const why = String(f?.hit || '页面提示').slice(0, 60);
     if (f?.kind === 'rate') {
       if (source !== 'read') this.rateUntil = Date.now() + 2 * 60 * 1000;
@@ -952,20 +1026,24 @@ export class DouyinBrowser {
       return new DouyinError('RISK', `抖音限流了（${why}），等两分钟再发，别连着重试。`);
     }
     this.policy.noteRisk('DOUYIN_VERIFY', `${where}后要验证（${why}）`, { source });
-    return new DouyinError('RISK', `抖音要验证（${why}），得主人在手机上过一下验证码。`);
+    return new DouyinError(
+      'RISK',
+      `抖音要验证（${why}）。点面板「登录 / 验证」打开验证窗口，完成后会自动收回后台。`,
+    );
   }
 
-  async checkRisk(page) {
+  async checkRisk(page, where = '刷抖音') {
     const f = await bodyFlags(page);
-    if (f.risk) throw this.riskError(f, '刷抖音', { source: 'read' });
+    if (f.risk) throw this.riskError(f, where, { source: 'read', page });
+    return f;
   }
 
-  async goto(page, url, waitMs = 4200) {
+  async goto(page, url, waitMs = 4200, where) {
     this.openThread = '';
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await humanPause(2200, 3600);
     if (waitMs) await page.waitForTimeout(waitMs);
-    await this.checkRisk(page);
+    await this.checkRisk(page, where);
     this.lastError = '';
   }
 
@@ -1014,6 +1092,8 @@ export class DouyinBrowser {
         '--disable-features=CalculateNativeWinOcclusion',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
+        // 同上：发图文走抖音，默认不能挂在代理出口上
+        ...this.proxyArgs(),
       ],
       ignoreDefaultArgs: ['--enable-automation'],
     });
@@ -1561,24 +1641,36 @@ export class DouyinBrowser {
   }
 
   async status() {
+    const verifyWindowOpen = !!(this.holdOpen && this.loginPage && !this.loginPage.isClosed());
     if (this.context) {
       const loggedIn = await this.isLoggedIn();
+      const sessionConfirmed = loggedIn && (await this.sessionAlive().catch(() => null)) === true;
+      const needsVerify = !!this.riskPageUrl && Date.now() - this.riskAt < RISK_PAGE_TTL;
       return {
         platform: 'douyin',
         running: true,
         headless: this.headless !== false,
         loggedIn,
         ok: loggedIn,
-        note: loggedIn ? '已登录' : '浏览器开着，但没登录',
+        sessionConfirmed,
+        needsVerify,
+        verifyWindowOpen,
+        verifyUrl: needsVerify ? this.riskPageUrl : '',
+        note: loggedIn ? (sessionConfirmed ? '已登录' : '登录态待确认（可能被限流或卡在验证）') : '浏览器开着，但没登录',
       };
     }
     const saved = this.savedLogin();
+    const needsVerify = !!this.riskPageUrl && Date.now() - this.riskAt < RISK_PAGE_TTL;
     return {
       platform: 'douyin',
       running: false,
       headless: true,
       loggedIn: !!saved,
       ok: !!saved,
+      sessionConfirmed: false,
+      needsVerify,
+      verifyWindowOpen,
+      verifyUrl: needsVerify ? this.riskPageUrl : '',
       note: saved ? `已登录（${saved.at.slice(0, 10)} 确认过，后台待命）` : '还没登录：在面板点「登录抖音」扫一次码',
     };
   }
@@ -1667,6 +1759,33 @@ export class DouyinBrowser {
   }
 
   async login() {
+    /**
+     * 后台页面命中的验证，必须回到**同一个页面**处理。
+     * 以前这里只会打开 /jingxuan 扫码页，主人在桌面上看到的二维码窗口
+     * 和真正弹验证的后台页不是同一个页面，于是怎么点都找不到验证入口。
+     */
+    if (this.riskPageUrl && Date.now() - this.riskAt >= RISK_PAGE_TTL) {
+      this.riskPageUrl = '';
+      this.riskAt = 0;
+      this.riskFrameSrc = '';
+    }
+    if (this.context) {
+      const alive = await this.sessionAlive({ force: true, ensure: true }).catch(() => null);
+      if (alive === false) {
+        this.riskPageUrl = '';
+        this.riskAt = 0;
+        this.riskFrameSrc = '';
+        this.log?.info?.('stroll douyin login expired', { hint: 'open qr login instead of verify page' });
+      }
+    }
+    if (this.riskPageUrl) {
+      const target = this.riskPageUrl;
+      const result = await this.openPageWindow(target, { verify: true });
+      if (result.ok && !result.closed) {
+        this.log?.info?.('stroll douyin verify window opened', { path: target.split(/[?#]/, 1)[0] });
+      }
+      return result;
+    }
     // 和 loginWindow 一样：先在队列外面占住窗口，排队中的任务一执行就退出
     this.holdOpen = true;
     if (this.closeTimer) clearTimeout(this.closeTimer);
@@ -1682,7 +1801,7 @@ export class DouyinBrowser {
       const ctx = this.context;
       if (!ctx) throw new DouyinError('NO_CONTEXT', '浏览器没起来，再点一次「登录」。');
       const page = await ctx.newPage();
-      this.loginPage = page;
+      this.ownLoginPage(page);
       await this.goto(page, `${ORIGIN}/jingxuan`, 2000);
       if (!(await this.isLoggedIn())) {
         await page.getByText('登录', { exact: true }).first().click({ timeout: 5000 }).catch(() => {});
@@ -1695,6 +1814,169 @@ export class DouyinBrowser {
         url: page.url(),
       };
     });
+  }
+
+  /** 打开当前后台页面，给主人一个可见窗口；不要求页面已经命中验证。 */
+  async openCurrentWindow() {
+    const target = [this.page, this.loginPage, this.dmPage]
+      .map((page) => (page && (!page.isClosed || !page.isClosed()) ? page.url?.() : ''))
+      .find((url) => /^https:\/\/www\.douyin\.com\//i.test(url ?? '')) ?? `${ORIGIN}/chat`;
+    return this.openPageWindow(target);
+  }
+
+  /** 把后台页抬到有头窗口；verify=true 时顺带挂验证消失后的自动收尾。 */
+  async openPageWindow(target, { verify = false } = {}) {
+    clearInterval(this.loginPoller);
+    this.loginPoller = null;
+    if (this.closeTimer) clearTimeout(this.closeTimer);
+    this.closeTimer = null;
+    if (this.holdOpen && this.loginPage && !this.loginPage.isClosed()) {
+      clearInterval(this.riskPoller);
+      this.riskPoller = null;
+      await this.loginWindowClose().catch(() => {});
+      return { ok: true, closed: true, message: '后台窗口已收起。' };
+    }
+    try {
+      let info;
+      let windowPage = null;
+      if (this.context && this.headless === false) {
+        this.holdOpen = true;
+        const page = this.loginPage && !this.loginPage.isClosed()
+          ? this.loginPage
+          : await this.context.newPage();
+        this.ownLoginPage(page);
+        await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+        await page.waitForTimeout(1800);
+        if (page.bringToFront) await page.bringToFront().catch(() => {});
+        windowPage = page;
+        info = { ok: true, url: page.url() };
+      } else {
+        info = await this.loginWindow(target, { skipRiskCheck: true });
+        windowPage = this.loginPage;
+      }
+      if (verify) {
+        const probe = windowPage && !windowPage.isClosed()
+          ? await this.wakeVerifyPage(windowPage, target).catch(() => null)
+          : null;
+        const frameProbe =
+          !probe?.risk && windowPage && !windowPage.isClosed() && /^https:\/\/rmc\.bytedance\.com\/verifycenter\/captcha\//.test(this.riskFrameSrc)
+            ? await this.mountVerifyFrame(windowPage, this.riskFrameSrc).catch(() => null)
+            : null;
+        this.log?.info?.('stroll douyin verify probe', {
+          path: String(target).split(/[?#]/, 1)[0],
+          risk: !!probe?.risk || !!frameProbe?.risk,
+          via: probe?.via || frameProbe?.via || '',
+        });
+        this.watchRiskPage(target);
+      }
+      return {
+        ok: true,
+        verify,
+        message: verify
+          ? windowPage && !windowPage.isClosed()
+            ? '验证窗口已打开：窗口里已经重新请求一次。验证码没出现就刷新一次；验证消失后会自动收回后台。'
+            : '验证窗口已打开，但没拿到可操作的页面；请点面板「处理验证」再试一次。'
+          : '后台页已打开；如果里面弹了验证，就在这个窗口里处理，完成后点「收起后台页」。',
+        url: info.url,
+      };
+    } catch (error) {
+      return { ok: false, code: error?.code ?? 'BROWSER_LAUNCH', error: `窗口没打开：${error?.message ?? String(error)}` };
+    }
+  }
+
+  /**
+   * 验证码是请求级的：无头页被关掉重开后，原验证 DOM 已经没了。
+   * 在有头页里补一次只读请求，让抖音重新弹验证。绝不重放发评论、发私信这类写请求。
+   */
+  async wakeVerifyPage(page, target) {
+    const targetUrl = String(target || page.url?.() || '');
+    const awemeId =
+      (targetUrl.match(/\/(?:video|note)\/(\d+)/) ?? [])[1] ||
+      (/^\d+$/.test(String(this.lastReadAweme ?? '')) ? String(this.lastReadAweme) : '');
+
+    if (awemeId) {
+      await page
+        .evaluate(async (id) => {
+          const q = new URLSearchParams({
+            device_platform: 'webapp',
+            aid: '6383',
+            channel: 'channel_pc_web',
+            aweme_id: String(id),
+            item_type: '0',
+            count: '1',
+            cursor: '0',
+            pc_client_type: '1',
+            version_code: '190500',
+            version_name: '19.5.0',
+            cookie_enabled: 'true',
+            platform: 'PC',
+            downlink: '10',
+          });
+          await fetch(`https://www.douyin.com/aweme/v1/web/comment/list/?${q}`, { credentials: 'include' }).catch(() => null);
+        }, awemeId)
+        .catch(() => {});
+      await page.waitForTimeout(1200);
+      const flags = await bodyFlags(page).catch(() => null);
+      if (flags?.risk) return { risk: true, via: 'comment' };
+    }
+
+    await page
+      .evaluate(async () => {
+        const q = new URLSearchParams({
+          device_platform: 'webapp',
+          aid: '6383',
+          channel: 'channel_pc_web',
+          is_new_notice: '1',
+          is_mark_read: '0',
+          notice_group: '6',
+          count: '1',
+          min_time: '0',
+          max_time: '0',
+          update_version_code: '170400',
+          pc_client_type: '1',
+          pc_libra_divert: 'Windows',
+          version_code: '170400',
+          version_name: '17.4.0',
+          cookie_enabled: 'true',
+          platform: 'PC',
+        });
+        await fetch(`https://www.douyin.com/aweme/v1/web/notice/?${q}`, { credentials: 'include' }).catch(() => null);
+      })
+      .catch(() => {});
+    await page.waitForTimeout(1500);
+    const flags = await bodyFlags(page).catch(() => null);
+    return { risk: !!flags?.risk, via: flags?.risk ? 'notice' : '' };
+  }
+
+  /** 请求重放没弹验证时，把后台抓到的验证码 iframe 嵌回有头页。 */
+  async mountVerifyFrame(page, src) {
+    const mounted = await page
+      .evaluate((frameSrc) => {
+        try {
+          document.getElementById('stroll-verify-frame')?.remove();
+          const frame = document.createElement('iframe');
+          frame.id = 'stroll-verify-frame';
+          frame.src = frameSrc;
+          Object.assign(frame.style, {
+            position: 'fixed',
+            inset: '0',
+            width: '100vw',
+            height: '100vh',
+            border: '0',
+            zIndex: '2147483647',
+            background: '#fff',
+          });
+          document.body.appendChild(frame);
+          return true;
+        } catch {
+          return false;
+        }
+      }, src)
+      .catch(() => false);
+    if (!mounted) return { risk: false, via: '' };
+    await page.waitForTimeout(1800);
+    const flags = await bodyFlags(page).catch(() => null);
+    return { risk: !!flags?.risk, via: flags?.risk ? 'frame' : '' };
   }
 
   /** 扫码是异步的：登录成功后落盘并关窗，不阻塞面板。 */
@@ -1711,7 +1993,7 @@ export class DouyinBrowser {
          * 这就是「登录完了那个网页还挂着好久」的真正原因。
          */
         this.sessionOkAt = 0;
-        if (await this.isLoggedIn()) {
+        if (await this.isLoggedIn({ strict: true })) {
           this.markLoggedIn();
           clearInterval(this.loginPoller);
           this.loginPoller = null;
@@ -1740,21 +2022,82 @@ export class DouyinBrowser {
   }
 
   /**
+   * 验证窗的收尾：验证码消失后收回有头窗口，恢复后台。
+   * 只在真正看到过验证、之后连续两次读不到风险时才收，避免页面刚加载就误关。
+   */
+  watchRiskPage(url) {
+    clearInterval(this.riskPoller);
+    const started = Date.now();
+    let sawRisk = false;
+    let clearHits = 0;
+    let emptyLogged = false;
+    this.riskPoller = setInterval(async () => {
+      const page = this.loginPage;
+      if (!page || page.isClosed()) {
+        clearInterval(this.riskPoller);
+        this.riskPoller = null;
+        return;
+      }
+      if (Date.now() - started < 8000) return;
+      if (!sawRisk && !emptyLogged && Date.now() - started > 20000) {
+        emptyLogged = true;
+        this.log?.warn?.('stroll douyin verify window empty', { path: String(url).split(/[?#]/, 1)[0] });
+      }
+      if (Date.now() - started > 5 * 60 * 1000) {
+        clearInterval(this.riskPoller);
+        this.riskPoller = null;
+        this.log?.warn?.('stroll douyin verify window timeout', { path: String(url).split(/[?#]/, 1)[0] });
+        return;
+      }
+      const flags = await bodyFlags(page).catch(() => null);
+      if (!flags) return;
+      if (flags.risk) {
+        sawRisk = true;
+        clearHits = 0;
+        return;
+      }
+      if (!sawRisk) return;
+      clearHits += 1;
+      if (clearHits < 2) return;
+      clearInterval(this.riskPoller);
+      this.riskPoller = null;
+      this.riskPageUrl = '';
+      this.riskAt = 0;
+      this.riskFrameSrc = '';
+      this.log?.info?.('stroll douyin verify cleared', { path: String(url).split(/[?#]/, 1)[0] });
+      await this.saveCookies({ force: true }).catch(() => {});
+      await this.loginWindowClose().catch(() => {});
+      await this.launch({ headless: true }).catch(() => {});
+    }, 2000);
+  }
+
+  /**
    * 轻量问一次服务端：这个 cookie 现在还能用吗。
    * 只看 cookie 在不在不够——会话被踢之后 cookie 还留着，页面却什么都读不到，
    * 表现就是「面板说已登录，实际私信一条都读不出来」。返回 null 表示没法判断（没有页面）。
    */
-  async sessionAlive({ force = false, maxAge = 5 * 60 * 1000 } = {}) {
+  async sessionAlive({ force = false, ensure = false, maxAge = 5 * 60 * 1000 } = {}) {
     const now = Date.now();
     if (!force && this.sessionOkAt && now - this.sessionOkAt < maxAge) return this.sessionOk;
     // 登录期间主页面是别人的，登录态要看登录页
-    const page = this.loginPage ?? this.page;
-    if (!page || page.isClosed() || !/douyin\.com/.test(page.url())) return null;
+    const onDouyin = (p) => p && !p.isClosed() && /^https:\/\/www\.douyin\.com\//i.test(p.url());
+    const pages = typeof this.context?.pages === 'function' ? this.context.pages() : [];
+    let page = [this.loginPage, this.page, this.dmPage, ...pages].find(onDouyin)
+      ?? this.loginPage
+      ?? this.page;
+    if (!page || page.isClosed()) return null;
+    if (!onDouyin(page)) {
+      // 写操作会在后面自己导航到作品/聊天页；先在主页借同源把会话问清楚。
+      if (!ensure) return null;
+      await page.goto(`${ORIGIN}/`, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+      if (!onDouyin(page)) return null;
+    }
     const res = await page
       .evaluate(async () => {
         try {
           const r = await fetch('/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&channel=channel_pc_web', {
             credentials: 'include',
+            signal: AbortSignal.timeout(5000),
           });
           const t = await r.json().catch(() => ({}));
           return { code: Number(t.status_code ?? -1), name: String(t.user?.nickname ?? ''), uid: String(t.user?.uid ?? '') };
@@ -1794,16 +2137,31 @@ export class DouyinBrowser {
     return this.selfName || '';
   }
 
-  async isLoggedIn() {
+  async isLoggedIn({ strict = false } = {}) {
     if (!this.context) return !!this.savedLogin();
     const cookies = await this.context.cookies(ORIGIN).catch(() => []);
     const ok = cookies.some((c) => c.name === 'sessionid' || c.name === 'sid_tt');
     if (!ok) return false;
     // cookie 在不代表服务端还认：被踢之后必须让主人重新扫码，而不是装作已登录
-    const alive = await this.sessionAlive().catch(() => null);
+    const alive = await this.sessionAlive({ force: strict, ensure: strict }).catch(() => null);
     if (alive === false) return false;
+    // 写动作必须由服务端确认；cookie 还在但会话查不清时继续写只会换来 403。
+    if (strict && alive !== true) return false;
     this.markLoggedIn();
     return ok;
+  }
+
+  async assertLoggedIn(what = '操作') {
+    if (await this.isLoggedIn({ strict: true })) return;
+    const cookies = this.context ? await this.context.cookies(ORIGIN).catch(() => []) : [];
+    const hasSession = cookies.some((c) => c.name === 'sessionid' || c.name === 'sid_tt');
+    if (!hasSession) {
+      throw new DouyinError('LOGIN_REQUIRED', `抖音还没登录，${what}前先点「登录 / 验证」扫码。`);
+    }
+    throw new DouyinError(
+      'LOGIN_REQUIRED',
+      `抖音登录没有被服务端确认（cookie 还在，但会话可能已失效或卡在验证）；先点「登录 / 验证」重新确认，再${what}。`,
+    );
   }
 
   /** 只清某个域名的 cookie，其它站点的原样留着。窗口没开时返回 cleared:0。 */
@@ -1867,21 +2225,18 @@ export class DouyinBrowser {
         headers: { 'user-agent': ua },
         signal: AbortSignal.timeout(15000),
       });
-      const fromUrl = /\/video\/(\d{10,24})/.exec(res.url ?? '')?.[1];
-      if (fromUrl) return fromUrl;
+      const fromUrl = /^https:\/\/(?:www\.)?douyin\.com\/(video|note)\/(\d{10,24})(?:[/?#]|$)/.exec(res.url ?? '');
+      if (fromUrl) return { id: fromUrl[2], kind: fromUrl[1] };
       const html = await res.text().catch(() => '');
-      return (
-        /"videoId"\s*:\s*"(\d{10,24})"/.exec(html)?.[1] ??
-        /\/video\/(\d{10,24})/.exec(html)?.[1] ??
-        null
-      );
+      const id = /"videoId"\s*:\s*"(\d{10,24})"/.exec(html)?.[1] ?? /\/video\/(\d{10,24})/.exec(html)?.[1];
+      return id ? { id, kind: 'video' } : null;
     } catch {
       return null;
     }
   }
 
   async idOf(value) {
-    return parseDouyinId(value) ?? (await this.resolveShort(value));
+    return parseDouyinId(value) ?? (await this.resolveShort(value))?.id ?? null;
   }
 
   /**
@@ -2030,10 +2385,11 @@ export class DouyinBrowser {
   async feed(limit = 6) {
     return this.serialize(async () => {
       const page = await this.getPage();
-      await this.goto(page, `${ORIGIN}/jingxuan`);
+      await this.goto(page, `${ORIGIN}/jingxuan`, undefined, '打开精选页');
       for (let i = 0; i < Math.max(1, Math.ceil(limit / 6)); i++) {
         await page.mouse.wheel(0, 900 + Math.floor(Math.random() * 420));
         await humanPause(1200, 2100);
+        await this.checkRisk(page, '滚动精选页');
       }
       const raw = await page.evaluate(feedScript(Math.min(20, Math.max(limit, 6))));
       const items = raw.map((item) => this.mapCard(item));
@@ -2133,45 +2489,83 @@ export class DouyinBrowser {
 
   async open(idOrUrl, { frames = 0, keep = 90 } = {}) {
     return this.serialize(async () => {
-      const id = await this.idOf(idOrUrl);
-      if (!id) throw new DouyinError('BAD_ID', '不是有效的抖音视频链接或 ID');
+      const directId = parseDouyinId(idOrUrl);
+      const target = directId ? { id: directId, kind: /\/note\//.test(String(idOrUrl)) ? 'note' : 'video' } : await this.resolveShort(idOrUrl);
+      if (!target) throw new DouyinError('BAD_ID', '不是有效的抖音作品链接或 ID');
+      const { id } = target;
       const page = await this.getPage();
-      await this.goto(page, `${ORIGIN}/video/${id}`, 4500);
-      const meta = await page.evaluate(metaScript);
-      const duration = meta.duration || this.durationOf(meta.duration) || 60;
-      const shots = [];
-      if (frames > 0) {
-        const box = await page.locator('[data-e2e="player-container"]').first().boundingBox().catch(() => null);
-        for (let i = 0; i < Math.min(3, frames); i++) {
-          const at = Math.max(1, Math.round(duration * ((i + 0.5) / frames)));
-          const ok = await page.evaluate(seekScript(at)).catch(() => false);
-          await humanPause(900, 1500);
-          if (!ok) break;
-          const shot = await page
-            .screenshot({
-              type: 'jpeg',
-              quality: 62,
-              clip: box ?? { x: 0, y: 0, width: 1280, height: 720 },
-            })
-            .catch(() => null);
-          if (shot) shots.push({ at, mime: 'image/jpeg', bytes: shot });
+      try {
+        await this.goto(page, `${ORIGIN}/${target.kind}/${id}`, 4500, '打开作品');
+        const landed = new URL(page.url());
+        if (landed.origin !== ORIGIN || ![`/note/${id}`, `/video/${id}`].includes(landed.pathname.replace(/\/$/, ''))) {
+          throw new DouyinError('WRONG_PAGE', '抖音没有打开这条作品，未读取其他页面的内容。');
         }
+        const kind = target.kind === 'note' || landed.pathname.startsWith('/note/') ? 'note' : 'video';
+        const meta = await page.evaluate(metaScript);
+        const gallery = kind === 'note' ? await page.evaluate(noteScript) : null;
+        const shots = [];
+        const requested = Math.min(3, Math.max(0, Math.trunc(frames) || 0));
+        let duration = meta.duration;
+        let framesReason = !requested ? 'NOT_REQUESTED' : gallery ? 'NOT_VIDEO' : '';
+        if (requested && !gallery) {
+          framesReason = 'PLAYER_NOT_READY';
+          try {
+            await page.waitForFunction(videoReady(), undefined, { timeout: 5000 });
+            const playableDuration = await page.evaluate(`(${openPlayer})?.duration ?? null`);
+            if (Number.isFinite(playableDuration) && playableDuration > 0) duration = playableDuration;
+            const frameCount = Number.isFinite(playableDuration) && playableDuration > 0 ? requested : 0;
+            for (let index = 0; index < frameCount; index += 1) {
+              const at = Math.floor(playableDuration * (index + 0.5) / requested * 10) / 10;
+              framesReason = 'SEEK_FAILED';
+              const playerIndex = await page.evaluate(seekScript(at));
+              if (playerIndex < 0) break;
+              framesReason = 'PLAYER_NOT_READY';
+              await page.waitForFunction(videoReady(at), undefined, { timeout: 4000 });
+              framesReason = 'SCREENSHOT_FAILED';
+              const player = page.locator('video').nth(playerIndex);
+              const bytes = await player.screenshot({ type: 'jpeg', quality: 62, timeout: 3500 });
+              shots.push({ at, mime: 'image/jpeg', bytes });
+              framesReason = '';
+            }
+          } catch (error) {
+            if (/target.*closed|target crashed|page crashed/i.test(String(error?.message ?? ''))) framesReason = 'PAGE_LOST';
+          }
+          if (framesReason) {
+            const flags = await this.checkRisk(page, '抽取画面');
+            if (flags?.login && !(await this.isLoggedIn())) framesReason = 'LOGIN_REQUIRED';
+          }
+        }
+        const frameNotes = {
+          NOT_VIDEO: '这是图文，不抽视频帧。',
+          NOT_REQUESTED: '本次没有请求画面。',
+          PLAYER_NOT_READY: '播放器没有在限时内加载可用画面；可能需要手动播放。',
+          SEEK_FAILED: '播放器没有定位到请求的时间点。',
+          SCREENSHOT_FAILED: '已定位，但没能截取播放器画面。',
+          PAGE_LOST: '抽帧时页面关闭或崩溃。',
+          LOGIN_REQUIRED: '页面提示需要登录，请在摸鱼面板登录抖音。',
+        };
+        this.lastAction = `open ${id}`;
+        return {
+          platform: 'douyin', kind, id,
+          title: truncate(meta.title, 80),
+          author: truncate(meta.author, 20),
+          dur: !gallery && Number.isFinite(duration) ? formatDuration(duration) : '',
+          stat: (meta.counts ?? []).join(' / '),
+          desc: truncate(gallery ? gallery.description : String(meta.detail ?? '').replace(/\n/g, ' '), 260),
+          comments: (meta.comments ?? []).slice(0, 5).map((c) => truncate(c, 90)),
+          url: `${ORIGIN}/${kind}/${id}`,
+          ...(gallery ? { currentImage: gallery.currentImage, imageCount: gallery.imageCount } : {}),
+          windowMode: this.headless === false ? 'foreground' : 'background',
+          frames: shots,
+          ...(framesReason ? { framesReason } : {}),
+          note: [shots.length ? `已附 ${shots.length} 张画面。` : '', frameNotes[framesReason]].filter(Boolean).join(''),
+        };
+      } catch (error) {
+        if (error?.name === 'TimeoutError' && !error.code) throw new DouyinError('PAGE_TIMEOUT', '打开抖音作品时页面加载超时。');
+        throw error;
+      } finally {
+        this.scheduleClose(keep);
       }
-      this.scheduleClose(keep);
-      this.lastAction = `open ${id}`;
-      return {
-        platform: 'douyin',
-        id,
-        title: truncate(meta.title, 80),
-        author: truncate(meta.author, 20),
-        dur: formatDuration(duration),
-        stat: (meta.counts ?? []).join(' / '),
-        desc: truncate(String(meta.detail ?? '').replace(/\n/g, ' '), 260),
-        comments: (meta.comments ?? []).slice(0, 5).map((c) => truncate(c, 90)),
-        url: `${ORIGIN}/video/${id}`,
-        frames: shots,
-        note: shots.length ? '画面已附上' : '没有抽画面；需要时把 frames 设成 1-3。',
-      };
     });
   }
 
@@ -3177,7 +3571,7 @@ export class DouyinBrowser {
       const id = await this.idOf(idOrUrl);
       if (!id) throw new DouyinError('BAD_ID', '不是有效的抖音视频/图文');
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，点不了赞');
+      await this.assertLoggedIn('点赞');
       await this.ensureVideo(page, id, { note: /\/note\//.test(String(idOrUrl)) });
       const like = page.locator('[data-e2e="video-player-digg"]').first();
       if (!(await like.count())) throw new DouyinError('NO_LIKE', '页面上没找到点赞按钮');
@@ -3209,7 +3603,7 @@ export class DouyinBrowser {
         const f = await bodyFlags(page);
         if (f.risk) throw this.riskError(f, '点赞');
         if (f.verify) {
-          throw new DouyinError('VERIFY_REQUIRED', '抖音要求短信验证：在面板点「登录抖音」开窗手动完成一次。');
+          throw new DouyinError('VERIFY_REQUIRED', '抖音要求短信验证：点面板「登录 / 验证」打开验证窗口，在窗口里完成一次。');
         }
         if (f.login) throw new DouyinError('LOGIN_REQUIRED', '抖音登录态失效了，去面板重新扫码');
         throw new DouyinError('NOT_CONFIRMED', `点了，但点赞状态没变（${before} → ${after || '读不到'}）；可能被拦截`);
@@ -3347,7 +3741,7 @@ export class DouyinBrowser {
     return this.serialize(async () => {
       const raw = String(idOrUrl ?? '').trim();
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，关注不了');
+      await this.assertLoggedIn('关注');
 
       const secUid = secUidOf(raw);
       let target = secUid;
@@ -3488,7 +3882,7 @@ export class DouyinBrowser {
         throw new DouyinError(
           needLogin ? 'NEED_LOGIN' : 'NOT_CONFIRMED',
           needLogin
-            ? `点了关注弹出了登录/验证：先用 stroll action=login 打开登录窗扫一次码。现场：${file}`
+            ? `点了关注弹出了登录/验证：先点面板「登录 / 验证」打开验证窗。现场：${file}`
             : `点了关注，按钮还是「${after || '空'}」。现场已存 ${file}`,
         );
       }
@@ -3804,7 +4198,7 @@ export class DouyinBrowser {
     if (!id) throw new DouyinError('BAD_ID', '不是有效的抖音视频');
     return this.serialize(async () => {
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，发不了评论');
+      await this.assertLoggedIn('发图片评论');
       await this.ensureVideo(page, id, { note: /\/note\//.test(String(idOrUrl)), quick: true });
       let input = await this.findCommentInput(page);
       if (!input) input = await this.openCommentEditor(page);
@@ -3855,7 +4249,7 @@ export class DouyinBrowser {
         }
       }
       const flags = await bodyFlags(page);
-      if (flags.verify) throw new DouyinError('VERIFY_REQUIRED', '抖音要求短信验证，先在手机上过一下。');
+      if (flags.verify) throw new DouyinError('VERIFY_REQUIRED', '抖音要求短信验证：点面板「登录 / 验证」打开验证窗口。');
       if (flags.risk) throw this.riskError(flags, '发图片评论');
       const pub = await Promise.race([published, page.waitForTimeout(1800).then(() => null)]);
       this.lastAction = `comment image ${id}`;
@@ -3897,8 +4291,8 @@ export class DouyinBrowser {
    * 实测有些版本评论对象埋在更深处，浅查会报 UI_TARGET_NOT_FOUND），
    * 找不到再用评论正文前 12 字兜底。返回 'clicked' / 'no-button' / 'not-found:…' / 'no-items'。
    */
-  async openReplyEditorByCid(page, cid, probe = '') {
-    return await page.evaluate(({ target, probe }) => {
+  async openReplyEditorByCid(page, cid) {
+    return await page.evaluate(({ target }) => {
       const flat = (s) => String(s ?? '').replace(/\s+/g, '');
       const hasCid = (obj, depth, seen) => {
         if (!obj || typeof obj !== 'object' || depth > 4 || seen.has(obj)) return false;
@@ -3922,13 +4316,12 @@ export class DouyinBrowser {
         }
         return false;
       };
-      const want = flat(probe).slice(0, 12);
       const items = Array.from(document.querySelectorAll('[data-e2e="comment-item"], .comment-item, .reply-item'));
       const seenText = [];
       for (const el of items) {
         const txt = String(el.innerText ?? '').replace(/\s+/g, ' ');
         if (seenText.length < 4) seenText.push(txt.slice(0, 36));
-        if (!(isTarget(el) || (want && flat(txt).includes(want)))) continue;
+        if (!isTarget(el)) continue;
         const btn = Array.from(el.querySelectorAll('[data-e2e="comment-reply"], button, span, div'))
           .find((n) => {
             if (String(n.innerText ?? '').trim() !== '回复') return false;
@@ -3940,7 +4333,7 @@ export class DouyinBrowser {
         return 'clicked';
       }
       return items.length ? `not-found:${seenText.join(' | ')}` : 'no-items';
-    }, { target: String(cid), probe: String(probe ?? '') }).catch(() => 'error');
+    }, { target: String(cid) }).catch(() => 'error');
   }
 
   /** 折叠的楼中楼要展开才渲染得出来：点几个「展开 N 条回复 / 更多回复」。 */
@@ -3970,17 +4363,135 @@ export class DouyinBrowser {
    */
   async openCommentPanel(page) {
     const list = page.locator('[data-e2e="comment-list"], #comment').first();
-    if (await list.count().catch(() => 0)) return true;
+    const items = page.locator('[data-e2e="comment-item"], .comment-item, .reply-item');
     const icon = page.locator('[data-e2e="feed-comment-icon"]').first();
-    if (await icon.count().catch(() => 0)) {
+    const clickIcon = async () => {
+      if (!(await icon.count().catch(() => 0))) return;
       await icon.click({ force: true, timeout: 4000 }).catch(() => {});
+    };
+    const waitItems = async (rounds) => {
+      for (let i = 0; i < rounds; i += 1) {
+        if (await items.count().catch(() => 0)) return true;
+        await page.waitForTimeout(250);
+      }
+      return false;
+    };
+    if (!(await list.count().catch(() => 0))) await clickIcon();
+    if (await waitItems(32)) {
+      return true;
     }
-    for (let i = 0; i < 24; i += 1) {
-      if (await list.count().catch(() => 0)) return true;
-      if (await page.locator('[data-e2e="comment-item"]').count().catch(() => 0)) return true;
-      await page.waitForTimeout(250);
+    // 页面可能只是挂了评论区的空壳而没有 hydrate；重载一次比对着 0 条评论空滚更可靠。
+    this.log?.info?.('stroll douyin ui empty comments', { url: String(page.url?.() ?? '').split(/[?#]/, 1)[0] });
+    if (typeof page.reload === 'function') {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
     }
-    return false;
+    await page.waitForTimeout(1200).catch(() => {});
+    if (!(await list.count().catch(() => 0))) await clickIcon();
+    if (!(await waitItems(32))) return false;
+    return true;
+  }
+
+  /**
+   * 直接调用页面自己的发布函数。
+   *
+   * 2026-12-01：评论页是「推荐」预览，只有 5 条；目标主楼在第 251 条，
+   * 页面上根本没有「最新」排序，靠找 DOM 永远找不到。
+   * 但评论组件带着页面自己的 `puhlishCommentItem`（抖音的拼写），
+   * 它内部会走完整签名/请求头，和点发送完全同一条路，而且不需要鼠标。
+   */
+  async replyViaPageApi(page, id, text, { root = '', parent = '' } = {}) {
+    if (!page || page.isClosed()) return { ok: false, code: 'PAGE_GONE' };
+    const result = await page
+      .evaluate(
+        async ({ text, root, parent }) => {
+          const el = document.querySelector('.comment-mainContent, [data-e2e="comment-item"], .comment-item');
+          const key = el && Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+          if (!key) return { missing: true, reason: 'no-fiber' };
+          let f = el[key];
+          let fn = null;
+          for (let i = 0; i < 30 && f; i += 1, f = f.return) {
+            const props = f.memoizedProps;
+            if (typeof props?.puhlishCommentItem === 'function') {
+              fn = props.puhlishCommentItem;
+              break;
+            }
+            if (typeof props?.publishCommentItem === 'function') {
+              fn = props.publishCommentItem;
+              break;
+            }
+          }
+          if (!fn) return { missing: true, reason: 'no-publish-fn' };
+          try {
+            const out = await fn({
+              text,
+              textExtra: [],
+              replyId: String(root),
+              replyToReplyId: parent && parent !== root ? String(parent) : '0',
+              commentSendCelltime: 0,
+              commentVideoCelltime: 0,
+            });
+            return {
+              statusCode: Number(out?.statusCode ?? -1),
+              statusMsg: String(out?.statusMsg ?? ''),
+              cid: String(out?.comment?.cid ?? ''),
+              status: Number(out?.comment?.status ?? 0),
+            };
+          } catch (error) {
+            return { error: String(error?.message ?? error).slice(0, 120) };
+          }
+        },
+        { text, root, parent },
+      )
+      .catch((error) => ({ error: String(error?.message ?? error).slice(0, 120) }));
+    if (result?.missing) {
+      this.log?.info?.('stroll douyin page fn missing', {
+        reason: result.reason,
+        url: String(page.url?.() ?? '').split(/[?#]/, 1)[0],
+      });
+      return { ok: false, code: 'PAGE_FN_MISSING', reason: result.reason };
+    }
+    if (result?.error) return { ok: false, code: 'PAGE_FN_ERROR', error: result.error };
+    if (result?.statusCode === 8) {
+      this.log?.warn?.('stroll douyin page reply rejected', { statusCode: 8, msg: result?.statusMsg || '' });
+      return { ok: false, code: 'LOGIN_REQUIRED', statusCode: 8, msg: result?.statusMsg || '登录已过期，请重新扫码登录' };
+    }
+    if (result?.cid) {
+      const cid = String(result.cid);
+      const status = await this.settleCommentStatus(page, id, cid, root, result.status);
+      this.log?.info?.('stroll douyin page reply', { cid, status });
+      return { ok: true, confirmed: true, cid, status, via: 'page' };
+    }
+    return { ok: false, code: 'PAGE_REJECTED', statusCode: result?.statusCode, msg: result?.statusMsg };
+  }
+
+  /**
+   * 先找目标；找不到就按 root 深扫主楼并展开，再回来找 parent。
+   * 以前只盲目滚到底，虚拟列表会把目标楼甩掉，永远报 UI_TARGET_NOT_FOUND。
+   */
+  async locateReplyTarget(page, { root = '', parent = '' } = {}) {
+    let state = await this.openReplyEditorByCid(page, parent);
+    if (state === 'clicked' || parent === root) {
+      return { state, rootFound: parent === root };
+    }
+    let rootFound = false;
+    for (let step = 0; step < 40; step += 1) {
+      const hit = await this.findReplyThread(page, root, '', step).catch(() => null);
+      if (hit?.found) {
+        rootFound = true;
+        break;
+      }
+      await page.waitForTimeout(450);
+    }
+    if (!rootFound) return { state, rootFound: false };
+    for (let round = 0; round < 3; round += 1) {
+      await page.waitForTimeout(700);
+      state = await this.openReplyEditorByCid(page, parent);
+      if (state === 'clicked') break;
+      const again = await this.findReplyThread(page, root, '', 0).catch(() => null);
+      if (!again?.found) break;
+      await this.expandCommentReplies(page).catch(() => 0);
+    }
+    return { state, rootFound };
   }
 
   /**
@@ -3995,24 +4506,22 @@ export class DouyinBrowser {
       this.log?.warn?.('stroll douyin ui panel missing', { id, parent });
       return { ok: false, code: 'UI_NO_PANEL' };
     }
-    // 能拿到原文就拿来兜底匹配；cid 深扫仍然是主判据
-    const info = await Promise.race([
-      this.commentStatus(id, parent).catch(() => null),
-      new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
-    ]);
-    const probe = String(info?.text ?? '');
-    let state = 'not-found';
-    for (let round = 0; round < 3; round += 1) {
-      state = await this.openReplyEditorByCid(page, parent, probe);
-      if (state === 'clicked') break;
-      if (state === 'no-button') break;
-      if (!(await this.expandCommentReplies(page))) break;
-      await page.waitForTimeout(700).catch(() => {});
-    }
-    if (state !== 'clicked') {
+    const located = await this.locateReplyTarget(page, { root, parent });
+    if (located.state !== 'clicked') {
       // 只认目标那一条，找不到就停：退而回复主楼会通知错人，也不是主人要的那一层。
-      this.log?.warn?.('stroll douyin ui target state', { id, parent, state: String(state).slice(0, 160) });
-      return { ok: false, code: `UI_${state === 'no-button' ? 'NO_BUTTON' : 'TARGET_NOT_FOUND'}` };
+      this.log?.warn?.('stroll douyin ui target state', {
+        id,
+        root,
+        parent,
+        rootFound: located.rootFound,
+        state: String(located.state).slice(0, 160),
+      });
+      return {
+        ok: false,
+        code: located.state === 'no-button'
+          ? 'UI_NO_BUTTON'
+          : located.rootFound ? 'UI_TARGET_NOT_FOUND' : 'UI_ROOT_NOT_FOUND',
+      };
     }
 
     const replyInput = await page
@@ -4075,7 +4584,9 @@ export class DouyinBrowser {
     await input.press('Enter').catch(() => {});
     const pub = await Promise.race([published, page.waitForTimeout(6000).then(() => null, () => null)]);
     if (!pub?.cid) return { ok: false, code: 'UI_NOT_CONFIRMED' };
-    return { ok: true, confirmed: true, cid: String(pub.cid), status: Number(pub.status ?? 0), via: 'ui' };
+    const cid = String(pub.cid);
+    const status = await this.settleCommentStatus(page, id, cid, root, Number(pub.status ?? 0));
+    return { ok: true, confirmed: true, cid, status, via: 'ui' };
   }
 
   async comment(idOrUrl, text, { mention = '', root = '', parent = '' } = {}) {
@@ -4095,7 +4606,7 @@ export class DouyinBrowser {
         if (clean) text = clean;
       }
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，发不了评论');
+      await this.assertLoggedIn('发评论');
 
       /**
        * 评论走接口还是走「真的点输入框打字」，由配置决定。
@@ -4114,12 +4625,20 @@ export class DouyinBrowser {
       // 前提是页面得停在这条视频上：实测从抖音首页调会被 403 挡回来，从 /video/ 页调才通。
       // 楼中楼只走带明确回复目标的请求；失败时不能落入顶层评论编辑器。
       let fast = null;
-      if (isReply || (!mention && viaApi)) {
+      if (viaApi && (isReply || !mention)) {
         await this.ensureVideo(page, id, { note: /\/note\//.test(String(idOrUrl)), quick: true });
         fast = await this.commentViaApi(page, id, text, { root, parent }).catch((e) => {
           if (e?.code === 'LOGIN_REQUIRED') throw e;
           return null;
         });
+        if (fast && !fast.cid) {
+          this.log?.warn?.('stroll dy comment api', {
+            http: fast.http,
+            code: fast.code,
+            signed: fast.signed,
+            msg: String(fast.msg ?? '').slice(0, 120),
+          });
+        }
         if (fast?.cid) {
           let status = fast.status;
           // 刚提交常是 7（审核中）；按 0.2/0.3/0.6 秒查一次，落定就走
@@ -4167,40 +4686,81 @@ export class DouyinBrowser {
       }
 
       if (isReply) {
-        /**
-         * 接口没给回执时，先回这层楼里找找有没有刚发出去的那句。
-         *
-         * 抖音经常「服务端收了、响应丢了」：她今天两次回复各卡了 241 秒（撞验证码），
-         * 评论实际出现在评论区，但插件既没 cid 也没记录 → 这层楼永远进不了
-         * 「有人回我」的监控，主人在楼里接着说话她再也收不到（2026-11-24）。
-         */
-        const probe = text.replace(/\s+/g, '').slice(0, 12);
-        // 4xx 是服务端明确拒绝，肯定没发出去；直接走真实输入框，别再多等一轮探测
+        if (!viaApi) {
+          await this.ensureVideo(page, id, { note: /\/note\//.test(String(idOrUrl)), quick: true });
+          await this.openCommentPanel(page);
+          const pageApi = await this.replyViaPageApi(page, id, text, { root, parent });
+          if (pageApi.ok) {
+            this.lastAction = `comment ${id}`;
+            return {
+              ok: true,
+              confirmed: true,
+              queued: false,
+              text,
+              mentioned: null,
+              cid: pageApi.cid,
+              status: pageApi.status,
+              visible: pageApi.status === 1 ? true : null,
+              note: '',
+              via: 'page',
+              root,
+              parent,
+              url: `https://www.douyin.com/video/${id}`,
+            };
+          }
+          if (pageApi.code === 'LOGIN_REQUIRED') {
+            throw new DouyinError(
+              'LOGIN_REQUIRED',
+              `抖音登录已过期，页面发布也没通过（${pageApi.msg || '用户未登录'}）。请到面板重新扫码登录后再发；没有改发新评论，也没有重复发送。`,
+            );
+          }
+          if (pageApi.code !== 'PAGE_FN_MISSING') {
+            throw new DouyinError(
+              'REPLY_NOT_CONFIRMED',
+              `抖音页面发布函数没接住楼中楼回复（${pageApi.code}${pageApi.statusCode != null ? ` / 码 ${pageApi.statusCode}` : ''}${pageApi.msg ? ` / ${pageApi.msg}` : ''}${pageApi.error ? ` / ${pageApi.error}` : ''}）；没有改发新评论，也没有重复发送。`,
+            );
+          }
+          const ui = await Promise.race([
+            this.replyViaUi(page, id, text, { root, parent }).catch((e) => ({
+              ok: false,
+              code: e?.code ?? 'UI_ERROR',
+              error: String(e?.message ?? e).slice(0, 80),
+            })),
+            new Promise((resolve) => setTimeout(() => resolve({ ok: false, code: 'UI_TIMEOUT' }), 60000)),
+          ]);
+          if (ui?.cid) {
+            this.lastAction = `comment ${id}`;
+            return {
+              ok: true,
+              confirmed: true,
+              queued: false,
+              text,
+              mentioned: null,
+              cid: ui.cid,
+              status: ui.status,
+              visible: ui.status === 1 ? true : null,
+              note: '',
+              via: 'ui',
+              root,
+              parent,
+              url: `https://www.douyin.com/video/${id}`,
+            };
+          }
+          throw new DouyinError(
+            'REPLY_NOT_CONFIRMED',
+            `真实输入框没发出楼中楼回复（${ui?.code ?? 'UI_UNKNOWN'}）；没有改发新评论，也没有重复发送。`,
+          );
+        }
+        const apiWhy = fast
+          ? `（HTTP ${fast.http} / 抖音码 ${fast.code} / 签名${fast.signed ? '已带' : '未带'}${fast.msg ? ` / ${String(fast.msg).slice(0, 80)}` : ''}）`
+          : '（接口没有返回可确认的结果）';
+        // 只有明确的 4xx 才能认定平台没收下；超时/5xx 可能已经发出，重发就会双发。
         const rejected = !!fast && Number(fast.http) >= 400 && Number(fast.http) < 500;
-        const kids = rejected
-          ? []
-          : await Promise.race([
-              this.commentReplies(id, root).catch(() => []),
-              new Promise((resolve) => setTimeout(() => resolve([]), 15000)),
-            ]);
-        const mine = kids.find((k) => String(k.text ?? '').replace(/\s+/g, '').includes(probe)) ?? null;
-        if (mine?.cid) {
-          this.lastAction = `comment ${id}`;
-          return {
-            ok: true,
-            confirmed: true,
-            queued: false,
-            text,
-            mentioned: null,
-            cid: mine.cid,
-            status: mine.status,
-            visible: mine.status === 1 ? true : null,
-            note: '',
-            via: 'api-verify',
-            root,
-            parent,
-            url: `https://www.douyin.com/video/${id}`,
-          };
+        if (!rejected) {
+          throw new DouyinError(
+            'REPLY_NOT_CONFIRMED',
+            `未拿到抖音楼中楼回复回执${apiWhy}；结果不确定，评论可能已经发出，请先查看原评论，不要立即重发。不会改走真实输入框重发。`,
+          );
         }
         /**
          * 接口被拦（403 / 空响应）时改走真实输入框。
@@ -4209,6 +4769,38 @@ export class DouyinBrowser {
          * 让抖音自己的页面脚本发，签名和字段都由它处理。找不到目标就停，
          * 绝不降级成顶层评论。
          */
+        await this.openCommentPanel(page);
+        const pageApi = await this.replyViaPageApi(page, id, text, { root, parent });
+        if (pageApi.ok) {
+          this.lastAction = `comment ${id}`;
+          return {
+            ok: true,
+            confirmed: true,
+            queued: false,
+            text,
+            mentioned: null,
+            cid: pageApi.cid,
+            status: pageApi.status,
+            visible: pageApi.status === 1 ? true : null,
+            note: '',
+            via: 'page',
+            root,
+            parent,
+            url: `https://www.douyin.com/video/${id}`,
+          };
+        }
+        if (pageApi.code === 'LOGIN_REQUIRED') {
+          throw new DouyinError(
+            'LOGIN_REQUIRED',
+            `抖音登录已过期，页面发布也没通过（${pageApi.msg || '用户未登录'}）。请到面板重新扫码登录后再发；没有改发新评论，也没有重复发送。`,
+          );
+        }
+        if (pageApi.code !== 'PAGE_FN_MISSING') {
+          throw new DouyinError(
+            'REPLY_NOT_CONFIRMED',
+            `未拿到抖音楼中楼回复回执${apiWhy}；页面发布函数也没接住（${pageApi.code}${pageApi.statusCode != null ? ` / 码 ${pageApi.statusCode}` : ''}${pageApi.msg ? ` / ${pageApi.msg}` : ''}${pageApi.error ? ` / ${pageApi.error}` : ''}）。没有改发新评论，也没有重复发送。`,
+          );
+        }
         const ui = await Promise.race([
           this.replyViaUi(page, id, text, { root, parent }).catch((e) => ({
             ok: false,
@@ -4235,7 +4827,7 @@ export class DouyinBrowser {
             url: `https://www.douyin.com/video/${id}`,
           };
         }
-        const why = fast ? `（HTTP ${fast.http} / 抖音码 ${fast.code} / 签名${fast.signed ? '已带' : '未带'}）` : '';
+        const why = apiWhy;
         const uiWhy = ui?.code ? `；真实输入框也没走通（${ui.code}）` : '';
         throw new DouyinError('REPLY_NOT_CONFIRMED', `未拿到抖音楼中楼回复回执${why}${uiWhy}；可能被拒绝或响应丢失，请先查看原评论，不要立即重发。不会改发新评论。`);
       }
@@ -4299,9 +4891,10 @@ export class DouyinBrowser {
       const pub = await Promise.race([published, page.waitForTimeout(2500).then(() => null)]);
       const flags = await bodyFlags(page);
       if (flags.verify) {
+        this.logRisk(flags, '发评论后检查回执', 'write', page);
         throw new DouyinError(
           'VERIFY_REQUIRED',
-          '抖音要求短信验证（不是封号）。在面板点「登录抖音」开窗，手动发一条评论并按提示完成验证；之后自动化才能继续。',
+          '抖音要求验证。点面板「登录 / 验证」打开验证窗口；先核对评论是否已发出，不要重发。',
         );
       }
       if (flags.risk) throw this.riskError(flags, '发评论');
@@ -4403,6 +4996,24 @@ export class DouyinBrowser {
     });
   }
 
+  /**
+   * 页面发布/UI 返回的 status 只代表「刚提交」，常见是 0。
+   * 回查一次最终状态；查不到就保持原值，不猜公开。
+   */
+  async settleCommentStatus(page, awemeId, cid, root = '', status = 0) {
+    let final = Number(status ?? 0);
+    if (!cid || final === 1 || typeof page?.waitForTimeout !== 'function') return final;
+    for (const wait of [200, 300, 600]) {
+      await page.waitForTimeout(wait).catch(() => {});
+      const st = await this.commentStatus(awemeId, cid, { root }).catch(() => null);
+      if (st && st.status > 0) {
+        final = st.status;
+        if (final !== 7) break;
+      }
+    }
+    return final;
+  }
+
   /** 按 cid 取单条评论的最终状态（发布接口返回的 status 只是「刚提交」，会变）。 */
   async commentStatus(awemeId, cid, { root = '' } = {}) {
     const page = this.page;
@@ -4437,6 +5048,7 @@ export class DouyinBrowser {
           return {
             cid: String(hit.cid),
             rootCid: root || (rootId === '0' ? String(hit.cid) : rootId),
+            uid: String(hit.user?.uid ?? ''),
             status: Number(hit.status ?? 0),
             text: String(hit.text ?? ''),
             extra: Array.isArray(hit.text_extra) ? hit.text_extra.map((e) => ({ type: e.type, sec_uid: e.sec_uid })) : [],
@@ -4452,6 +5064,7 @@ export class DouyinBrowser {
    * 用来确认「评论到底发出去没有」「@ 有没有真带上人」——DOM 只渲染前几十条，靠不住。
    */
   async commentList(awemeId, { pages = 3 } = {}) {
+    this.lastReadAweme = String(awemeId ?? '');
     const page = this.page;
     if (!page || !awemeId) return null;
     return await page
@@ -4475,10 +5088,10 @@ export class DouyinBrowser {
               platform: 'PC',
               downlink: '10',
             });
-            const r = await fetch(`https://www.douyin.com/aweme/v1/web/comment/list/?${q}`, { credentials: 'include' });
-            if (!r.ok) break;
+            const r = await fetch(`https://www.douyin.com/aweme/v1/web/comment/list/?${q}`, { credentials: 'include', signal: AbortSignal.timeout(10000) });
+            if (!r.ok) return out.length ? out : null;
             const d = await r.json().catch(() => null);
-            if (!d || !Array.isArray(d.comments)) break;
+            if (!d || (d.status_code != null && Number(d.status_code) !== 0) || !Array.isArray(d.comments)) return out.length ? out : null;
             for (const c of d.comments) {
               out.push({
                 cid: String(c.cid ?? ''),
@@ -4489,6 +5102,21 @@ export class DouyinBrowser {
                 create: Number(c.create_time ?? 0),
                 digg: Number(c.digg_count ?? 0),
                 status: Number(c.status ?? 0),
+                replyCount: Number(c.reply_comment_total ?? 0),
+                replyPreview: (() => {
+                  const raw = c.reply_comment;
+                  const rows = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : [];
+                  return rows.filter((reply) => reply?.cid).slice(0, 3).map((reply) => ({
+                    cid: String(reply.cid ?? ''),
+                    root: String(c.cid ?? ''),
+                    to: String(reply.reply_to_reply_id ?? ''),
+                    text: String(reply.text ?? ''),
+                    uid: String(reply.user?.uid ?? ''),
+                    user: String(reply.user?.nickname ?? ''),
+                    at: Number(reply.create_time ?? 0) * 1000,
+                    status: Number(reply.status ?? 0),
+                  }));
+                })(),
                 extra: Array.isArray(c.text_extra) ? c.text_extra.map((e) => ({ type: e.type, sec_uid: e.sec_uid, user_id: e.user_id })) : [],
                 // 抖音评论也能发图 / 大表情：把图源带上，读评论时可以真的看见
                 images: [
@@ -4622,6 +5250,7 @@ export class DouyinBrowser {
             user: String(hit.user?.nickname ?? ''),
             root: String(hit.reply_id ?? ''),
             status: Number(hit.status ?? 0),
+            extra: Array.isArray(hit.text_extra) ? hit.text_extra.map((e) => ({ type: e.type, sec_uid: e.sec_uid })) : [],
           };
         },
         { id: String(awemeId), cid: String(cid) },
@@ -4639,18 +5268,36 @@ export class DouyinBrowser {
    */
   async apiPage({ reason = '' } = {}) {
     let page = this.page;
-    const usable = () => {
-      if (!page || page.isClosed()) return false;
+    const onDouyin = (target) => {
+      if (!target || target.isClosed()) return false;
       try {
-        return /(^|\.)douyin\.com$/i.test(new URL(page.url()).hostname);
+        return /(^|\.)douyin\.com$/i.test(new URL(target.url()).hostname);
       } catch {
         return false;
       }
     };
     try {
-      if (!usable()) page = await this.getPage();
+      if (!onDouyin(page) && this.holdOpen) {
+        // 可见窗口开着时不能抢页面，只能复用；窗口被主人直接关掉时没人释放 holdOpen
+        const visible = this.loginPage && !this.loginPage.isClosed() ? this.loginPage : null;
+        if (visible) {
+          page = visible;
+        } else {
+          this.holdOpen = false;
+          this.log?.info?.('stroll dy holdOpen stale', { reason });
+        }
+      }
+      if (!onDouyin(page) && this.holdOpen && this.context) {
+        page = this.context.pages().find(onDouyin) ?? page;
+      }
+      if (!onDouyin(page)) page = await this.getPage();
       if (!page || page.isClosed()) return null;
-      if (!/(^|\.)douyin\.com$/i.test(new URL(page.url()).hostname)) {
+      if (!onDouyin(page)) {
+        // 可见窗口不能导航走；停在别的站点时宁可报读不到，也不打断主人
+        if (this.holdOpen) {
+          this.log?.warn?.('stroll dy read page not douyin', { reason });
+          return null;
+        }
         await page.goto(ORIGIN, { waitUntil: 'domcontentloaded', timeout: 20000 });
         await page.waitForTimeout(350);
       }
@@ -4672,12 +5319,15 @@ export class DouyinBrowser {
    * 通知接口连续 4 次都是同样的 6 条 @，新的子回复一条都没进来）。
    * 只能自己看他那几条评论下面的楼。
    */
-  async commentReplies(awemeId, rootCid, { count = 20 } = {}) {
+  async commentReplies(awemeId, rootCid, { count = 20, direct = false } = {}) {
+    this.lastReadAweme = String(awemeId ?? '');
     const page = await this.apiPage({ reason: 'commentReplies' });
     if (!page || !awemeId || !rootCid) {
+      if (direct) throw new DouyinError('COMMENTS_UNAVAILABLE', '打不开抖音评论页，暂时不能读取这一楼。');
       this.log?.info?.('stroll dy replies api', { page: !!page, awemeId: !!awemeId, rootCid: !!rootCid });
       return [];
     }
+    if (direct) await this.checkRisk(page, '读取楼中楼');
     /**
      * 用 `comment/list` 找主楼，读它自带的 `reply_comment` 预览。
      *
@@ -4686,11 +5336,11 @@ export class DouyinBrowser {
      * `comment/list` 是我们天天在用、确定有数据的接口，主楼对象里还带 2-3 条最新回复，
      * 对我们这种「只想知道刚有人回了什么」的场景够了。
      */
-    const evalArgs = { id: String(awemeId), root: String(rootCid), count };
+    const evalArgs = { id: String(awemeId), root: String(rootCid), count, direct };
     const runOnce = (target) =>
       target
       .evaluate(
-        async ({ id, root, count }) => {
+        async ({ id, root, count, direct }) => {
           const base = {
             device_platform: 'webapp',
             aid: '6383',
@@ -4723,6 +5373,64 @@ export class DouyinBrowser {
             const hit = list.find((c) => String(c.cid) === String(root)) ?? null;
             return { http: r.status, code: Number(d?.status_code ?? -1), hit, n: list.length };
           };
+          const grabReplies = () => {
+            const query = new URLSearchParams({ ...base, item_id: id, comment_id: root, cursor: '0' });
+            return fetchT(`https://www.douyin.com/aweme/v1/web/comment/list/reply/?${query}`).catch(() => null);
+          };
+          const mapReply = (c) => ({
+            cid: String(c.cid ?? ''),
+            text: String(c.text ?? ''),
+            root: direct ? root : String(c.reply_id ?? ''),
+            to: String(c.reply_to_reply_id ?? ''),
+            at: Number(c.create_time ?? 0) * 1000,
+            uid: String(c.user?.uid ?? ''),
+            user: String(c.user?.nickname ?? ''),
+            status: Number(c.status ?? 0),
+          });
+          if (direct) {
+            const response = await grabReplies();
+            const data = response?.ok ? await response.json().catch(() => null) : null;
+            const code = Number(data?.status_code ?? -1);
+            const items = Array.isArray(data?.comments) ? data.comments.filter((c) => c?.cid).slice(0, count).map(mapReply) : null;
+            if (code === 0 && items) {
+              return {
+                http: response?.status ?? -1,
+                code,
+                items,
+                hasMore: data?.has_more === true || Number(data?.has_more) === 1,
+                via: 'reply_api',
+              };
+            }
+            /**
+             * 回复接口只给 -1（参数被拒）时，多半是这个 cid 不属于该作品的一级评论。
+             * 先用评论列表确认，能确认就退回主楼自带预览，确认不了再明确报「不是主楼」。
+             */
+            if (code !== 8) {
+              const got = await grab({ cursor: '0', insert_ids: String(root) });
+              if (got.hit) {
+                const rawKids = got.hit.reply_comment;
+                const total = Number(got.hit.reply_comment_total ?? 0);
+                const kids = (Array.isArray(rawKids) ? rawKids : rawKids && typeof rawKids === 'object' ? [rawKids] : [])
+                  .filter((c) => c?.cid).slice(0, count).map(mapReply);
+                return {
+                  http: got.http,
+                  code: 0,
+                  items: kids,
+                  hasMore: total > kids.length,
+                  via: 'preview',
+                };
+              }
+              if (got.code === 0) {
+                return { http: got.http, code, items: null, notFound: true };
+              }
+            }
+            return {
+              http: response?.status ?? -1,
+              code,
+              items,
+              hasMore: false,
+            };
+          }
           // 先精确取（insert_ids 对公开评论有效），再退回翻前 3 页
           let got = await grab({ cursor: '0', insert_ids: String(root) });
           if (!got.hit) {
@@ -4734,7 +5442,27 @@ export class DouyinBrowser {
               }
             }
           }
-          if (!got.hit) return { http: got.http, code: got.code ?? -1, list: [], found: false };
+          if (!got.hit) {
+            /**
+             * 主楼不在公开列表前几页（@ 挂在别人的评论下、或列表顺序把它压下去了）时，
+             * 仍直接问一次楼中楼接口：它只要 item_id + comment_id，不要求主楼先出现。
+             */
+            const r = await grabReplies();
+            const d = r?.ok ? await r.json().catch(() => null) : null;
+            const arr = Array.isArray(d?.comments) ? d.comments.filter((c) => c?.cid) : [];
+            if (Number(d?.status_code ?? -1) === 0 && arr.length) {
+              return {
+                http: r?.status ?? -1,
+                code: 0,
+                found: true,
+                total: arr.length,
+                kind: 'reply_api',
+                via: 'reply_api',
+                list: arr.slice(0, count).map(mapReply),
+              };
+            }
+            return { http: got.http, code: got.code ?? -1, list: [], found: false };
+          }
           /**
            * `reply_comment` 抖音现在多数给的是**单个对象或 null**，不是数组
            * （2026-11-24 实测：reply_comment_total=30 的那条主评论，reply_comment 是 object）。
@@ -4758,14 +5486,7 @@ export class DouyinBrowser {
            * 连「接口也不给」的现场都留不下来。
            */
           if (!kids.length && (total > 0 || rawKids === null)) {
-            const q = new URLSearchParams({
-              ...base,
-              item_id: String(id),
-              comment_id: String(root),
-              cursor: '0',
-              count: String(count),
-            });
-            const r = await fetchT(`https://www.douyin.com/aweme/v1/web/comment/list/reply/?${q}`).catch(() => null);
+            const r = await grabReplies();
             if (r?.ok) {
               const d = await r.json().catch(() => null);
               const arr = d?.comments ?? [];
@@ -4813,20 +5534,27 @@ export class DouyinBrowser {
             total,
             kind: Array.isArray(rawKids) ? 'array' : rawKids === null ? 'null' : typeof rawKids,
             via,
-            list: kids.map((c) => ({
-              cid: String(c.cid ?? ''),
-              text: String(c.text ?? ''),
-              root: String(c.reply_id ?? ''),
-              to: String(c.reply_to_reply_id ?? ''),
-              at: Number(c.create_time ?? 0) * 1000,
-              uid: String(c.user?.uid ?? ''),
-              user: String(c.user?.nickname ?? ''),
-              status: Number(c.status ?? 0),
-            })),
+            list: kids.map(mapReply),
           };
         },
         evalArgs,
       );
+    if (direct) {
+      const result = await runOnce(page).catch(() => null);
+      if (result?.code === 0 && result.items) return { items: result.items, hasMore: result.hasMore, via: result.via };
+      await this.checkRisk(page, '读取楼中楼');
+      this.log?.info?.('stroll dy replies direct', {
+        http: result?.http ?? -1,
+        code: result?.code ?? -1,
+        items: result?.items?.length ?? 0,
+        notFound: !!result?.notFound,
+      });
+      if (result?.code === 8) throw new DouyinError('LOGIN_REQUIRED', '抖音未登录，请在摸鱼面板登录后再查。');
+      if (result?.notFound) {
+        throw new DouyinError('REPLY_ROOT_NOT_FOUND', '这个 cid 不是该视频的一级评论（可能已删除或不可见）；先拉评论区确认 reply_root。');
+      }
+      throw new DouyinError('COMMENTS_UNAVAILABLE', '没能确认这楼的回复，不代表没有回复。');
+    }
     /**
      * 页面正在导航/刷新时 evaluate 会抛「Execution context was destroyed」。
      *
@@ -4884,6 +5612,273 @@ export class DouyinBrowser {
       via: res?.via ?? '',
     });
     return out;
+  }
+
+  /**
+   * 接口看不见这层楼时，点开评论区读 DOM。
+   *
+   * 2026-12-01 实测：主人回复后，`comment/list/reply` 一直返回空（`found:false`），
+   * 但登录账号的页面里那条回复明明还在。抖音会把审核中/低权重的楼从接口里藏掉，
+   * 只剩「点开评论区 → 展开回复 → 读页面」这条路。
+   *
+   * 只做读：不改正文、不点回复按钮；找不到就如实返回空，不猜。
+   */
+  async commentRepliesViaUi(awemeId, rootCid, { probe = '', count = 20 } = {}) {
+    const id = String(awemeId ?? '').trim();
+    const root = String(rootCid ?? '').trim();
+    if (!/^\d+$/.test(id) || !/^\d+$/.test(root)) return [];
+    // 有可见的登录/验证窗时别抢页面：导航走会让主人正在做的验证前功尽弃
+    if (this.holdOpen) return [];
+    const page = await this.apiPage({ reason: 'commentRepliesUi' });
+    if (!page) return [];
+    await this.ensureVideo(page, id, { quick: true });
+    if (!(await this.openCommentPanel(page))) {
+      this.log?.info?.('stroll dy replies ui', { root: root.slice(-6), found: false, why: 'no-panel' });
+      return [];
+    }
+    let found = false;
+    let targetRoot = root;
+    let last = null;
+    for (let step = 0; step < 24; step += 1) {
+      const r = await this.findReplyThread(page, root, probe, step).catch(() => null);
+      if (r?.found) {
+        found = true;
+        if (/^\d+$/.test(String(r.cid ?? ''))) targetRoot = String(r.cid);
+        break;
+      }
+      last = r;
+      await page.waitForTimeout(450);
+    }
+    if (!found) {
+      this.log?.info?.('stroll dy replies ui', {
+        root: root.slice(-6),
+        found: false,
+        why: 'not-in-dom',
+        items: last?.items ?? 0,
+        panel: !!last?.panel,
+        probe: !!probe,
+      });
+      return [];
+    }
+    let list = [];
+    for (let round = 0; round < 3; round += 1) {
+      await page.waitForTimeout(800);
+      const got = await this.collectReplyThread(page, targetRoot).catch(() => null);
+      if (got?.list?.length > list.length) list = got.list;
+      // 已经展开出内容就先收；只有预览时再点一次「更多回复」
+      if (list.length > 1 || round === 2) break;
+      const again = await this.findReplyThread(page, targetRoot, probe, 0).catch(() => null);
+      if (!again?.found) break;
+      await this.expandCommentReplies(page).catch(() => 0);
+    }
+    this.log?.info?.('stroll dy replies ui', {
+      root: root.slice(-6),
+      found: true,
+      n: list.length,
+    });
+    return list.slice(0, count);
+  }
+
+  /** 在评论区里找到主评论，并把它的「展开 N 条回复」点开。 */
+  async findReplyThread(page, rootCid, probe = '', step = 0) {
+    return await page.evaluate(({ root, probe, step }) => {
+      const flat = (s) => String(s ?? '').replace(/\s+/g, '');
+      const readObj = (el) => {
+        const seen = new Set();
+        const walk = (obj, depth) => {
+          if (!obj || typeof obj !== 'object' || depth > 4 || seen.has(obj)) return null;
+          if (obj.cid && obj.text && obj.user) return obj;
+          seen.add(obj);
+          for (const key of Object.keys(obj)) {
+            if (key === 'return' || key === 'stateNode' || key === 'children' || key === '_owner' || key === 'alternate') continue;
+            const v = obj[key];
+            if (v && typeof v === 'object') {
+              const hit = walk(v, depth + 1);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
+        for (const key of Object.keys(el)) {
+          if (key.startsWith('__reactProps$')) {
+            const hit = walk(el[key], 0);
+            if (hit) return hit;
+          }
+          if (!key.startsWith('__reactFiber$')) continue;
+          let f = el[key];
+          for (let i = 0; i < 16 && f; i += 1, f = f.return) {
+            const hit = walk(f.memoizedProps, 0) ?? walk(f.pendingProps, 0);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      };
+      const list = document.querySelector('[data-e2e="comment-list"], #comment, [class*="commentList"]');
+      const items = Array.from(document.querySelectorAll('[data-e2e="comment-item"], .comment-item, .reply-item'));
+      const want = flat(probe).slice(0, 12);
+      let hit = null;
+      for (const el of items) {
+        const obj = readObj(el);
+        if (obj && String(obj.cid) === String(root)) {
+          hit = { el, obj };
+          break;
+        }
+        if (!hit && want) {
+          const loose = readObj(el);
+          if (loose && flat(loose.text).includes(want)) hit = { el, obj: loose };
+          else if (flat(el.innerText).includes(want)) hit = { el, obj: loose };
+        }
+      }
+      if (!hit && step > 0 && list) {
+        // 评论区是虚拟滚动：每次往下挪一屏，下一轮再找
+        list.scrollTop += Math.max(320, Math.floor(list.clientHeight * 0.8));
+      }
+      if (!hit) return { found: false, items: items.length, panel: !!list };
+      const btns = Array.from(hit.el.querySelectorAll('span,div,button')).filter((n) => {
+        if (n.children.length) return false;
+        if (!/展开.*回复|查看全部|更多回复|共\d+条回复/.test(String(n.innerText ?? '').trim())) return false;
+        const r = n.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      btns.slice(0, 3).forEach((n) => n.click());
+      hit.el.scrollIntoView({ block: 'center' });
+      return { found: true, cid: String(hit.obj?.cid ?? '') };
+    }, { root: String(rootCid), probe: String(probe ?? ''), step: Number(step) || 0 }).catch(() => null);
+  }
+
+  /** 从展开后的主评论里读子回复；优先读 React props，读不到再按文本块兜底。 */
+  async collectReplyThread(page, rootCid) {
+    return await page.evaluate(({ root }) => {
+      const readObj = (el) => {
+        const seen = new Set();
+        const walk = (obj, depth) => {
+          if (!obj || typeof obj !== 'object' || depth > 4 || seen.has(obj)) return null;
+          if (obj.cid && obj.text && obj.user) return obj;
+          seen.add(obj);
+          for (const key of Object.keys(obj)) {
+            if (key === 'return' || key === 'stateNode' || key === 'children' || key === '_owner' || key === 'alternate') continue;
+            const v = obj[key];
+            if (v && typeof v === 'object') {
+              const hit = walk(v, depth + 1);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        };
+        for (const key of Object.keys(el)) {
+          if (key.startsWith('__reactProps$')) {
+            const hit = walk(el[key], 0);
+            if (hit) return hit;
+          }
+          if (!key.startsWith('__reactFiber$')) continue;
+          let f = el[key];
+          for (let i = 0; i < 16 && f; i += 1, f = f.return) {
+            const hit = walk(f.memoizedProps, 0) ?? walk(f.pendingProps, 0);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      };
+      const items = Array.from(document.querySelectorAll('[data-e2e="comment-item"], .comment-item, .reply-item'));
+      let rootEl = null;
+      let rootObj = null;
+      for (const el of items) {
+        const obj = readObj(el);
+        if (obj && String(obj.cid) === String(root)) {
+          rootEl = el;
+          rootObj = obj;
+          break;
+        }
+      }
+      if (!rootEl) return { found: false, list: [] };
+      const out = [];
+      const seen = new Set();
+      const push = (o, fallbackAt = 0) => {
+        if (!o || !o.cid || !o.text) return;
+        const cid = String(o.cid);
+        if (cid === String(root) || seen.has(cid)) return;
+        seen.add(cid);
+        const at = Number(o.create_time ?? 0) * 1000;
+        out.push({
+          cid,
+          text: String(o.text),
+          root: String(o.reply_id ?? root),
+          to: String(o.reply_to_reply_id ?? ''),
+          at: at || fallbackAt || Date.now(),
+          uid: String(o.user?.uid ?? ''),
+          user: String(o.user?.nickname ?? ''),
+          status: Number(o.status ?? 1),
+        });
+      };
+      /**
+       * 主楼可能是子评论（@ 挂在别人的楼里）。
+       * 这时不能只认 `reply_id === root`：同一层楼的所有子回复 `reply_id`
+       * 都指向最上面的主评论。按「谁回到谁」把整条父子链收进来，
+       * 才能读到主人接着回的那一句。
+       */
+      const objects = [];
+      const seenCid = new Set();
+      for (const el of items) {
+        const obj = readObj(el);
+        if (!obj || !obj.cid || seenCid.has(String(obj.cid))) continue;
+        seenCid.add(String(obj.cid));
+        objects.push(obj);
+      }
+      const family = new Set([String(root)]);
+      for (let round = 0; round < 6; round += 1) {
+        let grew = false;
+        for (const obj of objects) {
+          const cid = String(obj.cid);
+          if (family.has(cid)) continue;
+          const rid = String(obj.reply_id ?? '');
+          const to = String(obj.reply_to_reply_id ?? '');
+          if (rid === String(root) || (to && family.has(to))) {
+            family.add(cid);
+            grew = true;
+          }
+        }
+        if (!grew) break;
+      }
+      for (const obj of objects) {
+        if (family.has(String(obj.cid)) && String(obj.cid) !== String(root)) push(obj);
+      }
+      // 主楼自带的最新回复预览也并进来（接口给过、页面不一定重复渲染）
+      const preview = rootObj?.reply_comment;
+      for (const o of (Array.isArray(preview) ? preview : preview ? [preview] : [])) push(o);
+      /**
+       * React props 读不到子回复时按文本块兜底。
+       * 块格式是「昵称 / 正文 / 时间·地点 / 回复 分享 赞」。
+       */
+      if (!out.length) {
+        const flat = (s) => String(s ?? '').replace(/\s+/g, '');
+        const hash = (s) => {
+          let h = 2166136261;
+          for (let i = 0; i < s.length; i += 1) {
+            h ^= s.charCodeAt(i);
+            h = Math.imul(h, 16777619);
+          }
+          return (h >>> 0).toString(36);
+        };
+        const lines = String(rootEl.innerText ?? '').split('\n').map((s) => s.trim()).filter(Boolean);
+        const timeRe = /(分钟前|小时前|昨天|前天|\d{4}-\d{2}-\d{2}|·)/;
+        let started = false;
+        for (let i = 0; i < lines.length; i += 1) {
+          if (!started) {
+            if (String(rootObj?.text ?? '') && flat(lines[i]).includes(flat(rootObj.text).slice(0, 10))) started = true;
+            continue;
+          }
+          if (!timeRe.test(lines[i])) continue;
+          const text = lines[i - 1] ?? '';
+          const user = lines[i - 2] ?? '';
+          if (!text || !user || /^回复$|^分享$|^赞/.test(user)) continue;
+          const cid = `ui-${hash(`${user}|${text}`)}`;
+          if (seen.has(cid)) continue;
+          seen.add(cid);
+          out.push({ cid, text, root: String(root), to: '', at: Date.now(), uid: '', user, status: 1 });
+        }
+      }
+      return { found: true, list: out };
+    }, { root: String(rootCid) }).catch(() => null);
   }
 
   /**
@@ -5898,6 +6893,7 @@ export class DouyinBrowser {
    * 不在面板里就把本地文件当图片发上去。
    */
   async sendStickerInChat(page, input, { file = '', src = '', name = '' } = {}) {
+    await this.assertLoggedIn('发表情');
     // 有 src 才值得开面板找（开面板要一两秒）；纯本地文件直接走上传
     if (src) {
       /**
@@ -6392,7 +7388,7 @@ export class DouyinBrowser {
         throw new DouyinError('BAD_TARGET', '抖音私信需要主人的 sec_uid（MS4w 开头）');
       }
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，发不了私信');
+      await this.assertLoggedIn('发私信');
       try {
         await this.goto(page, `${ORIGIN}/user/${uid}`, 4600);
         const clicked = await this.clickVisibleText(page, '私信');
@@ -7461,7 +8457,7 @@ export class DouyinBrowser {
     }
     return this.serialize(async () => {
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，进不了群');
+      await this.assertLoggedIn('进群');
       await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
       await humanPause(1400, 2200);
       const clicked = await page
@@ -7587,7 +8583,7 @@ export class DouyinBrowser {
     if (!who) throw new DouyinError('BAD_TARGET', '没有会话昵称，回不了');
     return this.serialize(async () => {
       const page = await this.chatPageForSend();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，发不了私信');
+      await this.assertLoggedIn('回私信');
       const options = { exactOnly: true };
       let via = 'folder';
       const clearMark = () => page.evaluate(({ selector, attr }) => {
@@ -7636,6 +8632,7 @@ export class DouyinBrowser {
     const who = String(name ?? '').trim();
     if (!who) throw new DouyinError('BAD_TARGET', '没有会话昵称，回不了');
     if (stranger) return this.replyStrangerDm(who, text);
+    await this.assertLoggedIn('回私信');
     // 各段耗时带上：主人在追「一秒内」，得知道慢在哪一段（挂在回执里，不额外打日志）
     const t0 = Date.now();
     // 私信页正停在这个会话上：不用跳转、不用点会话，直接打字回车。
@@ -7721,7 +8718,6 @@ export class DouyinBrowser {
     return this.serialize(async () => {
       // 专用页：发完留在那个人的会话上，下一次同一个人的回复就是毫秒级
       const page = await this.chatPageForSend();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录，发不了私信');
       try {
         // 已经在这个会话里就直接用：省一次整页跳转和点击，回私信快好几秒
         // 用 chatThread 而不是 openThread：后者被 dmPage 的读取共用，会误判
@@ -8106,7 +9102,7 @@ export class DouyinBrowser {
     }
     return await this.serialize(async () => {
       const page = await this.getPage();
-      if (!(await this.isLoggedIn())) throw new DouyinError('LOGIN_REQUIRED', '抖音还没登录');
+      await this.assertLoggedIn('发消息');
       const opened = await (async () => {
         if (!/\/chat/.test(page.url())) await this.gotoChat(page);
         if (name) {
@@ -8254,6 +9250,7 @@ export class DouyinBrowser {
         '--disable-features=CalculateNativeWinOcclusion',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
+        ...this.proxyArgs(),
       ],
       ignoreDefaultArgs: ['--enable-automation'],
     });
@@ -8598,7 +9595,7 @@ export class DouyinBrowser {
    * 专门用来登录的窗口：开一个有头窗口停在登录页，期间不自动关页。
    * 不复用「一起看」，免得扫码扫到一半被 scheduleClose 关掉。
    */
-  async loginWindow(url, { clearCookies = null, platform = 'douyin' } = {}) {
+  async loginWindow(url, { clearCookies = null, platform = 'douyin', skipRiskCheck = false } = {}) {
     this.assertPlatformOn(platform);
     // 先在队列外面把窗口占住：排在后面的后台任务一执行就会立刻退出
     this.holdOpen = true;
@@ -8630,9 +9627,17 @@ export class DouyinBrowser {
         await this.getPage({ forLogin: true, platform }).catch(() => null);
         await this.closeLoginPage();
         const page = await ctx.newPage();
-        this.loginPage = page;
+        this.ownLoginPage(page);
         this.assertPlatformOn(platform);
-        if (url) await this.goto(page, url, 2200);
+        if (url) {
+          if (skipRiskCheck) {
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+            await page.waitForTimeout(2200);
+          } else {
+            await this.goto(page, url, 2200);
+          }
+          if (page.bringToFront) await page.bringToFront().catch(() => {});
+        }
         return { ok: true, url: page.url() };
       } catch (error) {
         this.holdOpen = false;
@@ -8646,6 +9651,21 @@ export class DouyinBrowser {
     await this.closeLoginPage().catch(() => {});
     await this.close({ keepWatch: true }).catch(() => {});
     return { ok: true };
+  }
+
+  /**
+   * 记住登录/验证窗，并在主人直接点 X 关掉时立刻松开窗口锁。
+   * 以前只在下一次读接口时才发现窗口没了，发评论会被「登录窗开着」挡住。
+   */
+  ownLoginPage(page) {
+    if (this.loginPage === page) return;
+    this.loginPage = page;
+    page.once?.('close', () => {
+      if (this.loginPage !== page) return;
+      this.loginPage = null;
+      this.holdOpen = false;
+      this.log?.info?.('stroll dy verify window closed');
+    });
   }
 
   /** 收掉登录窗那个标签页（扫完码 / 取消 / 重新打开前都要收）。 */

@@ -1526,6 +1526,12 @@ check('草稿有效期设置校验上下界和无效输入',
 const ttlCfg = { ...DEFAULTS, enabled: true, draftTtlMinutes: 120 };
 const ttlWorld = new StrollWorld({ cfg: ttlCfg, dataDir: path.join(tmp, 'ttl'), persist: (patch) => Object.assign(ttlCfg, patch) });
 const ttlArgs = { action: 'comment', platform: 'bilibili', target: 'BV1SVsd6MEGZ', text: '测试审批有效期' };
+ttlWorld.bili.view = async () => ({
+  aid: 1,
+  bvid: 'BV1SVsd6MEGZ',
+  title: '测试视频',
+  url: 'https://www.bilibili.com/video/BV1SVsd6MEGZ',
+});
 let ttlSends = 0;
 ttlWorld.bili.comment = async () => {
   ttlSends += 1;

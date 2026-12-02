@@ -1798,7 +1798,7 @@ const mustNoon = new Date();
 mustNoon.setHours(12, 0, 0, 0);
 let noonGuard = 0;
 while (dayKey(mustNoon, world.timeZone) !== mustDay && noonGuard < 3) {
-  mustNoon.setDate(mustNoon.getDate() - 1);
+  mustNoon.setDate(mustNoon.getDate() + (dayKey(mustNoon, world.timeZone) < mustDay ? 1 : -1));
   noonGuard += 1;
 }
 const prevMustCfg = { like: world.cfg.mustLike, dailyLikes: world.cfg.dailyLikes, auto: world.cfg.autoSessionsPerDay };

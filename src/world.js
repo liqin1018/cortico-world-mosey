@@ -4621,12 +4621,15 @@ export class StrollWorld {
       if (this.cfg.openTalk === true) result.followUp = '看完用一两句跟主人说说你的反应，别只复述简介。';
       this.store.markSeen(`douyin:open:${result.id}`);
       this.policy.noteRead('douyin', { open: true });
-      const blobs = (result.frames ?? []).map((f, i) => ({
-        bytes: f.bytes,
-        mime: f.mime,
-        name: `douyin-${result.id}-${f.at}s.jpg`,
-        fallbackText: `抖音画面 第 ${f.at} 秒（第 ${i + 1} 张）`,
-      }));
+      const blobs = (result.frames ?? []).map((frame, index) => {
+        const { bytes, mime = 'image/jpeg', imageIndex, at } = frame;
+        if (result.kind !== 'note') {
+          return { bytes, mime, name: `douyin-${result.id}-${at}s.jpg`, fallbackText: `抖音画面 第 ${at} 秒（第 ${index + 1} 张）` };
+        }
+        const ext = mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1];
+        const fallbackText = imageIndex ? `抖音图文 第 ${imageIndex} 张` : '抖音图文当前页截图';
+        return { bytes, mime, name: `douyin-${result.id}-${imageIndex ?? 'current'}.${ext}`, fallbackText };
+      });
       delete result.frames;
       return { text: JSON.stringify({ notice: CONTENT_NOTICE, ok: true, ...result }), blobs };
     }
@@ -6368,7 +6371,7 @@ export class StrollWorld {
       if (only === 'card') return null;
     }
     const info = await this.douyin.open(m[0], { frames: 1, keep: 120 }).catch(() => null);
-    if (!info?.frames?.length) return null;
+    if (info?.kind === 'note' || !info?.frames?.length) return null;
     try {
       const dir = path.join(this.dataDir, 'media');
       fs.mkdirSync(dir, { recursive: true });

@@ -193,7 +193,15 @@ const noteScript = String.raw`(() => {
   const description = clean(info?.innerText)
     || clean(document.querySelector('meta[property="og:description"]')?.content)
     || clean(document.querySelector('meta[name="description"]')?.content);
-  return { description, currentImage: counter ? Number(counter[1]) : null, imageCount: counter ? Number(counter[2]) : null };
+  const sources = Array.from(gallery?.querySelectorAll('.dySwiperSlide') ?? [], (slide) => {
+    const image = slide.querySelector('img');
+    return image?.currentSrc || image?.src || '';
+  });
+  return {
+    description, sources,
+    currentImage: counter ? Number(counter[1]) : sources.length === 1 ? 1 : null,
+    imageCount: counter ? Number(counter[2]) : sources.length || null,
+  };
 })()`;
 
 const watchScript = String.raw`(() => {
@@ -2485,6 +2493,40 @@ export class DouyinBrowser {
     return score;
   }
 
+  async noteImages(page, sources, requested) {
+    const selected = [];
+    for (const [index, src] of sources.entries()) {
+      if (!/^https:\/\/(?:[\w-]+\.)*(?:douyinpic|byteimg|douyincdn)\.com\//i.test(src)) continue;
+      if (selected.some((item) => this.sameSrc(item.src, src))) continue;
+      selected.push({ src, imageIndex: index + 1 });
+      if (selected.length === requested) break;
+    }
+    const images = await Promise.all(selected.map(async ({ src, imageIndex }) => {
+      const bytes = await this.imageBytes(src, page).catch(() => null);
+      const mime = imageMimeOf(bytes);
+      if (!mime || bytes.length > 6 * 1024 * 1024) return null;
+      return { imageIndex, mime, bytes };
+    }));
+    return images.filter(Boolean);
+  }
+
+  async noteScreenshot(page) {
+    const player = page.locator('[data-e2e="player-container"]').first();
+    const visible = await player.evaluate((container) => {
+      const box = container.getBoundingClientRect();
+      const x = box.left + box.width / 2;
+      const y = box.top + box.height / 2;
+      if (!container.contains(document.elementFromPoint(x, y))) return false;
+      return Array.from(container.querySelectorAll('img')).some((image) => {
+        const rect = image.getBoundingClientRect();
+        return image.naturalWidth > 0 && rect.width >= 120 && rect.height >= 90 &&
+          rect.left <= x && rect.left + rect.width >= x && rect.top <= y && rect.top + rect.height >= y;
+      });
+    }, undefined, { timeout: 1500 });
+    if (!visible) return null;
+    return player.screenshot({ type: 'jpeg', quality: 80, timeout: 3500 });
+  }
+
   async open(idOrUrl, { frames = 0, keep = 90 } = {}) {
     return this.serialize(async () => {
       const directId = parseDouyinId(idOrUrl);
@@ -2504,7 +2546,23 @@ export class DouyinBrowser {
         const shots = [];
         const requested = Math.min(9, Math.max(0, Math.trunc(frames) || 0));
         let duration = meta.duration;
-        let framesReason = !requested ? 'NOT_REQUESTED' : gallery ? 'NOT_VIDEO' : '';
+        let framesReason = !requested ? 'NOT_REQUESTED' : '';
+        if (requested && gallery) {
+          shots.push(...await this.noteImages(page, gallery.sources, requested));
+          if (!shots.length) {
+            const flags = await this.checkRisk(page, '读取图文');
+            if (page.url() !== landed.href) throw new DouyinError('WRONG_PAGE', '图文页面已切换，未截取其他作品。');
+            const bytes = await this.noteScreenshot(page).catch(() => null);
+            const mime = imageMimeOf(bytes);
+            if (mime) shots.push({ screenshot: true, mime, bytes });
+            else framesReason = flags?.login && !(await this.isLoggedIn()) ? 'LOGIN_REQUIRED' : 'IMAGE_UNAVAILABLE';
+          } else if (shots.length < Math.min(requested, gallery.imageCount)) {
+            framesReason = 'IMAGE_PARTIAL';
+          }
+          this.log?.info?.('stroll dy note images', {
+            id, requested, captured: shots.length, screenshot: !!shots[0]?.screenshot, framesReason,
+          });
+        }
         if (requested && !gallery) {
           framesReason = 'PLAYER_NOT_READY';
           try {
@@ -2544,7 +2602,8 @@ export class DouyinBrowser {
           }
         }
         const frameNotes = {
-          NOT_VIDEO: '这是图文，不抽视频帧。',
+          IMAGE_UNAVAILABLE: '未能读取图集原图或截取当前页，请根据正文查看。',
+          IMAGE_PARTIAL: '部分图片未能读取，已保留成功的图片。',
           NOT_REQUESTED: '本次没有请求画面。',
           PLAYER_NOT_READY: '播放器没有在限时内加载可用画面；可能需要手动播放。',
           SEEK_FAILED: '播放器没有定位到请求的时间点。',
@@ -2552,6 +2611,10 @@ export class DouyinBrowser {
           PAGE_LOST: '抽帧时页面关闭或崩溃。',
           LOGIN_REQUIRED: '页面提示需要登录，请在摸鱼面板登录抖音。',
         };
+        let attached = shots.length ? `已附 ${shots.length} 张画面。` : '';
+        if (gallery && shots.length) {
+          attached = shots[0].screenshot ? '原图读取失败，已附当前页截图。' : `已附图集第 ${shots.map((shot) => shot.imageIndex).join('、')} 张。`;
+        }
         this.lastAction = `open ${id}`;
         return {
           platform: 'douyin', kind, id,
@@ -2566,7 +2629,7 @@ export class DouyinBrowser {
           windowMode: this.headless === false ? 'foreground' : 'background',
           frames: shots,
           ...(framesReason ? { framesReason } : {}),
-          note: [shots.length ? `已附 ${shots.length} 张画面。` : '', frameNotes[framesReason]].filter(Boolean).join(''),
+          note: [attached, frameNotes[framesReason]].filter(Boolean).join(''),
         };
       } catch (error) {
         if (error?.name === 'TimeoutError' && !error.code) throw new DouyinError('PAGE_TIMEOUT', '打开抖音作品时页面加载超时。');

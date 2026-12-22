@@ -33,7 +33,7 @@ export const TOOL_DECLS = [
           maximum: 9,
           description:
             'open 用：抽几帧画面。B站会把多帧拼成一张分镜图（每格带时间码，9 帧一张比 3 张独立小图还便宜）；' +
-            '抖音用播放页截图。配合 at 用就是「定点看这一段」。默认 9。',
+            '抖音视频用播放页截图，图文按顺序取最多 9 张图片。0 只读文字，省略时按面板设置。',
         },
         hd: {
           type: 'boolean',
@@ -168,7 +168,7 @@ export function activeToolDecls({ bilibili, douyin }) {
       url: { type: 'string', description: douyin ? '视频、图文或群邀请链接。' : '视频、动态或专栏链接。' },
       id: { type: 'string', description: douyin ? '视频 ID。' : 'BV 号、av 号、动态 ID 或 cv 号。' },
       query: { type: 'string', description: douyin ? '查找表情时用的关键词。' : '搜索词。' },
-      frames: { type: 'integer', minimum: 0, maximum: 9, description: 'open 用：抽几帧画面；0 为不抽帧。' },
+      frames: { type: 'integer', minimum: 0, maximum: 9, description: douyin ? '视频抽帧数或图集取图上限，0 只读文字。' : 'open 用：抽几帧画面；0 为不抽帧。' },
       watch_action: { ...read.parameters.properties.watch_action, description: 'start 开始陪看；stop 结束；mark 看这里；status 查进度。' },
     }, bilibili ? ['tag', 'reply_root', 'cid'] : ['at', 'hd']),
     select(write, `${label}：点赞、关注、评论、回复、发动态、私信。${bilibili ? 'save 加入稍后再看；reply_notice_id 用于回复评论通知。' : '支持发图、发/收藏表情和给表情改名；群消息用 dm。'} 公开动作默认生成待审批草稿，未批准不会发送；不要自己批准。`, {

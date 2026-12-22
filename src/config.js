@@ -800,8 +800,8 @@ const VIEWING = {
       },
       [P + 'framesPerOpen']: {
         type: 'integer',
-        title: '看视频抽几帧',
-        description: '看视频抽几帧。默认 9，B站会拼成一张图约 184 token；0 = 不抽帧（只看文字）。',
+        title: '视频抽帧和图集张数',
+        description: '默认 9，设为 0 只看文字。抖音图文按顺序读取最多这么多张图片，B站视频会拼成一张分镜图。',
         minimum: 0,
         maximum: 9,
         'x-suffix': ' 帧',

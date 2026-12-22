@@ -1303,6 +1303,17 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
   let captures = 0;
   let playerReady = false;
   let noteMetaFallback = false;
+  const photoUrl = (index) => `https://p3.douyinpic.com/photo-${index}.webp?sign=fixture`;
+  let photos = Array.from({ length: 5 }, (_, index) => photoUrl(index + 1));
+  let downloaded = [];
+  let screenshot = png;
+  let screenshotCount = 0;
+  let photoCovered = false;
+  const failedPhotos = new Set();
+  dy.imageBytes = async (src) => {
+    downloaded.push(src);
+    return failedPhotos.has(src) ? null : png;
+  };
   let failCaptureAt = 0;
   let seekTimeouts = 0;
   let verification = false;
@@ -1334,12 +1345,31 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
         if (noteMetaFallback) {
           return selector.includes('meta[name="description"]') ? { content: '图文元描述' } : null;
         }
-        return selector.includes('player-container') ? { innerText: '1/5' } : selector.includes('og:description') ? null : { innerText: '1/5\n图文正文' };
+        return selector.includes('player-container') ? {
+          innerText: photos.length > 1 ? `1/${photos.length}` : '',
+          querySelectorAll: (query) => query === '.dySwiperSlide' ? photos.map((src) => ({
+            querySelector: () => ({ currentSrc: src }),
+          })) : [],
+        } : selector.includes('og:description') ? null : { innerText: '图文正文' };
       } } });
       if (script.includes('currentTime =')) { seeks += 1; return 0; }
       return script.endsWith('?.duration ?? null') ? meta.duration : meta;
     },
-    locator: () => ({ nth: () => ({ screenshot: async () => {
+    locator: (selector) => ({ first: () => ({
+      evaluate: async (inspect) => {
+        const box = { left: 100, top: 50, width: 500, height: 600 };
+        const photo = { naturalWidth: 1080, getBoundingClientRect: () => box };
+        return vm.runInNewContext(`(${inspect})(container)`, {
+          container: { getBoundingClientRect: () => box, contains: (node) => node === photo, querySelectorAll: () => [photo] },
+          document: { elementFromPoint: () => photoCovered ? {} : photo },
+        });
+      },
+      screenshot: async () => {
+        if (selector !== '[data-e2e="player-container"]') throw new Error('截图区域不对');
+        screenshotCount++;
+        return screenshot;
+      },
+    }), nth: () => ({ screenshot: async () => {
       captures += 1;
       if (captures === failCaptureAt) throw new Error('截图失败');
       return png;
@@ -1369,13 +1399,44 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
   const beforeNote = captures;
   const beforeNoteSeeks = seeks;
   const gallery = await dy.open(`${noteUrl}?tracking=private`, { frames: 2 });
-  check('抖音图文保留 note 链接、页码和正文，不尝试视频抽帧', url === noteUrl && gallery.url === noteUrl &&
+  check('抖音图文按作品顺序附原图，保留链接、页码和正文', url === noteUrl && gallery.url === noteUrl &&
     gallery.kind === 'note' && gallery.imageCount === 5 && gallery.currentImage === 1 && gallery.desc === '图文正文' &&
-    gallery.framesReason === 'NOT_VIDEO' && seeks === beforeNoteSeeks && captures === beforeNote);
+    !gallery.framesReason && gallery.frames.length === 2 && downloaded.join() === photos.slice(0, 2).join() &&
+    seeks === beforeNoteSeeks && captures === beforeNote && !screenshotCount);
+  const openNote = (frames) => viewer.toolStroll({ action: 'open', url: noteUrl, frames });
+  photos = Array.from({ length: 11 }, (_, index) => photoUrl(index + 1));
+  const configured = await openNote();
+  check('抖音图集沿用 6 张设置，附件带页码和真实格式，回执不含图片链接', configured.blobs.length === 6 &&
+    configured.blobs[0].mime === 'image/png' && configured.blobs[0].name.endsWith('-1.png') &&
+    /第 1 张/.test(configured.blobs[0].fallbackText) && !configured.text.includes('sign=fixture'));
+  check('抖音图集按次指定 1 张，最多 9 张', (await openNote(1)).blobs.length === 1 && (await openNote(12)).blobs.length === 9);
+  downloaded = [];
+  const disabled = await openNote(0);
+  check('抖音图文关闭取图时仅读文字', !disabled.blobs.length && asJson(disabled).framesReason === 'NOT_REQUESTED' &&
+    !downloaded.length && !screenshotCount);
+  photos = [photoUrl(1), photoUrl(1) + '2', 'https://example.org/avatar', photoUrl(4), photoUrl(5)];
+  failedPhotos.add(photoUrl(4));
+  const some = await openNote(5);
+  check('抖音图集去重、排除站外地址，部分失败保留真实页码', some.blobs.length === 2 &&
+    /第 5 张/.test(some.blobs[1].fallbackText) && asJson(some).framesReason === 'IMAGE_PARTIAL' &&
+    downloaded.join() === [photoUrl(1), photoUrl(4), photoUrl(5)].join());
+  photos = [photoUrl(4)];
+  const single = await openNote(2);
+  check('抖音单图原图失败时仅截作品区', asJson(single).imageCount === 1 && single.blobs.length === 1 && screenshotCount === 1 &&
+    /截图/.test(asJson(single).note) && !asJson(single).framesReason);
+  photoCovered = true;
+  const covered = await openNote(1);
+  check('抖音图集被弹窗遮住时不把弹窗当图片', !covered.blobs.length && screenshotCount === 1 &&
+    asJson(covered).framesReason === 'IMAGE_UNAVAILABLE');
+  photoCovered = false;
+  screenshot = null;
+  const missing = await openNote(2);
+  check('抖音图文原图和截图都失败时保留正文并说明', !missing.blobs.length &&
+    asJson(missing).framesReason === 'IMAGE_UNAVAILABLE' && asJson(missing).desc === '图文正文');
   noteMetaFallback = true;
   const fallback = await dy.open(`${noteUrl}?meta`, { frames: 2 });
   check('抖音图文缺正文节点时回退到页面描述', fallback.kind === 'note' && fallback.desc === '图文元描述' &&
-    fallback.imageCount === null && fallback.currentImage === null && fallback.framesReason === 'NOT_VIDEO' &&
+    fallback.imageCount === null && fallback.currentImage === null && fallback.framesReason === 'IMAGE_UNAVAILABLE' &&
     seeks === beforeNoteSeeks && captures === beforeNote);
   noteMetaFallback = false;
   seekTimeouts = 1;
@@ -3348,6 +3409,9 @@ check(
 );
 check('画面落盘了（能复用/排查）', !!shared?.file && fs.existsSync(shared.file));
 check('没有链接就不走分享路径', (await world.shareDouyinLink('阿柚', '在吗')) === null);
+world.douyin.open = async () => ({ kind: 'note', frames: [{ bytes: png }] });
+check('后台图文附件不会自动变成私信分享图片', (await world.shareDouyinLink('阿柚', 'https://www.douyin.com/note/7123456789012345678')) === null &&
+  shareCalls.length === 2);
 world.douyin.open = async () => {
   throw new Error('拿不到视频');
 };

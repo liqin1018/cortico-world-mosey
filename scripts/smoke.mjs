@@ -1302,27 +1302,46 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
   let seeks = 0;
   let captures = 0;
   let playerReady = false;
-  let screenshotFails = false;
+  let noteMetaFallback = false;
+  let failCaptureAt = 0;
+  let seekTimeouts = 0;
   let verification = false;
   const meta = { title: '作品', detail: '作品正文', duration: 251 };
+  const player = (left, readyState) => ({
+    readyState, duration: readyState ? 251 : NaN,
+    getBoundingClientRect: () => ({ left, right: left + 640, top: 50, bottom: 410, width: 640, height: 360 }),
+  });
+  const videos = [player(-650, 0), player(160, 4)];
   dy.headless = true;
   dy.launchedChannel = 'msedge';
   dy.sessionOk = true;
   dy.scheduleClose = () => {};
   dy.getPage = async () => ({
     url: () => url,
-    waitForFunction: async () => { if (!playerReady) throw new Error('timeout'); },
+    waitForFunction: async (script) => {
+      if (!playerReady) throw new Error('timeout');
+      if (!script.includes('at = null') && seekTimeouts > 0) {
+        seekTimeouts--;
+        throw Object.assign(new Error('seek timeout'), { name: 'TimeoutError' });
+      }
+      if (script.includes('at = null') && !vm.runInNewContext(script, {
+        document: { querySelectorAll: () => videos }, innerHeight: 900, innerWidth: 1440,
+      })) throw new Error('选中了屏幕外的预加载播放器');
+    },
     evaluate: async (script) => {
       if (typeof script === 'function') return verification ? { risk: true, kind: 'verify', hit: '完成验证' } : {};
-      if (script.includes('currentImage')) return vm.runInNewContext(script, { document: { querySelector: (selector) =>
-        selector.includes('player-container') ? { innerText: '1/5' } : selector.includes('og:description') ? null : { innerText: '1/5\n图文正文' },
-      } });
+      if (script.includes('currentImage')) return vm.runInNewContext(script, { document: { querySelector: (selector) => {
+        if (noteMetaFallback) {
+          return selector.includes('meta[name="description"]') ? { content: '图文元描述' } : null;
+        }
+        return selector.includes('player-container') ? { innerText: '1/5' } : selector.includes('og:description') ? null : { innerText: '1/5\n图文正文' };
+      } } });
       if (script.includes('currentTime =')) { seeks += 1; return 0; }
       return script.endsWith('?.duration ?? null') ? meta.duration : meta;
     },
     locator: () => ({ nth: () => ({ screenshot: async () => {
       captures += 1;
-      if (screenshotFails) throw new Error('截图失败');
+      if (captures === failCaptureAt) throw new Error('截图失败');
       return png;
     } }) }),
   });
@@ -1330,16 +1349,43 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
   const empty = await dy.open(videoUrl, { frames: 2 });
   check('抖音播放器未就绪时保留正文并解释抽帧失败', empty.framesReason === 'PLAYER_NOT_READY' && empty.desc === '作品正文' && !empty.frames.length);
   playerReady = true;
-  screenshotFails = true;
+  failCaptureAt = 1;
   const noShot = await dy.open(videoUrl, { frames: 2 });
-  check('抖音定位成功但截图失败时明确区分', noShot.framesReason === 'SCREENSHOT_FAILED' && !noShot.frames.length);
-  screenshotFails = false;
+  check('抖音跳过屏外预加载播放器，截图失败时明确区分', noShot.framesReason === 'SCREENSHOT_FAILED' && !noShot.frames.length);
+  check('抖音抽帧失败日志带请求数、已取数和原因', diagnostics.some(([event, info]) =>
+    event === 'stroll dy frames' && info.requested === 2 && info.captured === 0 && info.framesReason === 'SCREENSHOT_FAILED'));
+  failCaptureAt = captures + 2;
+  const partial = await dy.open(videoUrl, { frames: 3 });
+  check('抖音中途截图失败保留已有画面和失败原因', partial.frames.length === 1 && partial.framesReason === 'SCREENSHOT_FAILED');
   const shots = await dy.open(videoUrl, { frames: 9 });
-  check('抖音按实际截取张数覆盖全片，最多三张', shots.frames.length === 3 && shots.frames[2].at > 200 && !shots.framesReason);
+  check('抖音按 9 帧覆盖全片', shots.frames.length === 9 && shots.frames[8].at > 230 && !shots.framesReason);
+  const viewer = new StrollWorld({ cfg: { ...cfg, douyin: true, framesPerOpen: 6, openMode: 'both' },
+    dataDir: path.join(tmp, 'dy-frames'), persist: () => {} });
+  viewer.douyin = dy;
+  const open = (frames) => viewer.toolStroll({ action: 'open', url: videoUrl, frames });
+  check('抖音 open 默认遵循设置，单次可选 1 帧、最多 9 帧，0 关闭',
+    (await open()).blobs.length === 6 && (await open(1)).blobs.length === 1 &&
+    (await open(10)).blobs.length === 9 && asJson(await open(0)).framesReason === 'NOT_REQUESTED');
+  const beforeNote = captures;
+  const beforeNoteSeeks = seeks;
   const gallery = await dy.open(`${noteUrl}?tracking=private`, { frames: 2 });
   check('抖音图文保留 note 链接、页码和正文，不尝试视频抽帧', url === noteUrl && gallery.url === noteUrl &&
     gallery.kind === 'note' && gallery.imageCount === 5 && gallery.currentImage === 1 && gallery.desc === '图文正文' &&
-    gallery.framesReason === 'NOT_VIDEO' && seeks === 4 && captures === 4);
+    gallery.framesReason === 'NOT_VIDEO' && seeks === beforeNoteSeeks && captures === beforeNote);
+  noteMetaFallback = true;
+  const fallback = await dy.open(`${noteUrl}?meta`, { frames: 2 });
+  check('抖音图文缺正文节点时回退到页面描述', fallback.kind === 'note' && fallback.desc === '图文元描述' &&
+    fallback.imageCount === null && fallback.currentImage === null && fallback.framesReason === 'NOT_VIDEO' &&
+    seeks === beforeNoteSeeks && captures === beforeNote);
+  noteMetaFallback = false;
+  seekTimeouts = 1;
+  const retried = await dy.open(videoUrl, { frames: 2 });
+  check('抖音定位短暂超时后重试同一帧，补齐原定分镜', retried.frames.length === 2 &&
+    !retried.framesReason && seeks === beforeNoteSeeks + 3 && retried.frames[0].at < retried.frames[1].at);
+  seekTimeouts = 3;
+  const stalled = await dy.open(videoUrl, { frames: 9 });
+  check('抖音持续定位失败只重试一次，明确返回原因', stalled.framesReason === 'SEEK_FAILED' &&
+    stalled.frames.length === 0 && seekTimeouts === 1);
   verification = true;
   playerReady = false;
   const blocked = await dy.open(videoUrl, { frames: 2 }).catch((error) => error);
@@ -2490,6 +2536,47 @@ world.running = prevRunningM;
 world.cfg.bilibili = prevCfgM.bilibili;
 world.cfg.mentionWatch = prevCfgM.mentionWatch;
 
+{
+  const candidates = new StrollWorld({
+    cfg: { ...cfg, bilibili: true, douyin: true, interests: '游戏,音乐' },
+    dataDir: path.join(tmp, 'feed'), persist: () => {},
+  });
+  candidates.compactStatus = async () => ({ policy: {}, pending: [] });
+  candidates.bili.inbox = async () => [];
+  candidates.bili.following = async () => new Set(['2']);
+  const cards = [
+    { id: '1', author: '小鹿', title: '游戏音乐', like: '99999999' },
+    { id: '2', author: '小鹿', title: '新作' },
+    { id: '3', author: '阿柚', title: '游戏音乐', like: '99999999' },
+    { id: '4', author: '阿澈', title: '散步' },
+    { id: '5', author: '阿柚', title: '旧作' },
+  ];
+  candidates.bili.request = async () => ({ list: cards.map(({ id, author, title, like }) =>
+    ({ bvid: id, owner: { name: author, mid: id }, title, stat: { like } })) });
+  candidates.douyin.getPage = async () => ({ mouse: { wheel: async () => {} }, evaluate: async () => cards });
+  candidates.douyin.goto = candidates.douyin.checkRisk = async () => {};
+  for (const platform of ['bilibili', 'douyin']) {
+    const read = async (action, n) => asJson(await candidates.toolStroll({ action, platform, n }));
+    for (const id of ['1', '3', '5']) candidates.store.markSeen(`${platform}:open:${id}`);
+    const fresh = (await read('feed', 2)).items;
+    check(`${platform} 未看作品优先于高分旧作和同作者旧作`, fresh.map((v) => v.id).join() === '2,4' && fresh.every((v) => !v.watched));
+    const brief = (await read('brief')).feed;
+    check(`${platform} 简报不足才补旧作，标记看过且作者不重复`, brief.length === 3 &&
+      brief[2].watched === true && brief[2].author === '阿柚' && new Set(brief.map((v) => v.author)).size === 3);
+    const source = platform === 'bilibili' ? '热榜' : '精选';
+    check(`${platform} 简报缺少兴趣和关注时显示来源，保留兴趣与关注理由`,
+      brief.find((v) => v.id === '4')?.why === source && brief.every((v) => v.why?.trim()) &&
+      brief.find((v) => v.id === '2')?.why === (platform === 'bilibili' ? '你关注的人' : source) &&
+      brief[2].why === '兴趣：游戏、音乐');
+    candidates.store.markSeen(`${platform}:open:2`);
+    candidates.store.addViewed({ platform, id: '4' });
+    const old = (await read('feed', 5)).items;
+    check(`${platform} 全看过时兼容仅有观看历史的作品，宁缺不重复`, old.length === 3 && old.every((v) => v.watched === true));
+  }
+  candidates.bili.following = async () => { throw new Error('关注列表不可用'); };
+  check('关注查询失败时 B站简报仍给出热榜理由', (await candidates.brief('bilibili')).feed.some((v) => v.why === '热榜'));
+}
+
 /* ---------------- B站楼中楼：多人、翻页与审批 ---------------- */
 {
   const rw = new StrollWorld({
@@ -2549,6 +2636,32 @@ world.cfg.mentionWatch = prevCfgM.mentionWatch;
     firstPlan.parent === first && secondPlan.parent === second && firstPlan.root === root && secondPlan.root === root);
   check('B站动态子评论查询传真实 oid/type 并翻到第二页', reads.some((query) => query.pn === 2) && reads.every((query) => query.oid === '42' && query.type === 17));
   {
+    const savedRequest = rw.bili.request;
+    const notice = { mid: '101', replyText: '原文', at: ctime, commentHints: [first] };
+    const top = { ...rawReply(first, '101', '原文', ctime - 5), root: '0' };
+    rw.bili.request = async (route, params) => {
+      if (route === '/x/msgfeed/at') return { items: [{ id: 7, user: { mid: '101' }, at_time: ctime,
+        item: { uri: url + '#reply' + first, root_id: 0, source_content: '原文' } }] };
+      if (params.root === second) return { root: { ...top, rpid_str: second } };
+      return { root: top };
+    };
+    const locate = (item) => rw.bili.findReplyAnchor(17, '42', { root: '0', notice: item });
+    const anchor = await locate((await rw.bili.mentions())[0]);
+    check('B站 @ 缺主楼和 source_id 时按链接评论 ID 直查，允许相差 5 秒', anchor?.root === first && anchor.parent === first);
+    check('B站 @ 直查拒绝错 ID、错 UID、正文不符、超时和多个命中',
+      !await locate({ ...notice, commentHints: ['88'] }) && !await locate({ ...notice, mid: '102' }) &&
+      !await locate({ ...notice, replyText: '原' }) && !await locate({ ...notice, at: ctime + 1 }) &&
+      !await locate({ ...notice, commentHints: [first, second] }));
+    rw.bili.request = savedRequest;
+    page2[0].ctime += 4;
+    check('B站楼中楼允许通知时间偏差', (await plan({ reply_notice_id: 'reply:12' })).parent === second);
+    page2[0].ctime = ctime;
+    page2.push(rawReply('888', '101', msg[0].item.source_content, ctime + 2));
+    check('B站 source_id 只是线索，跨页同人同文冲突必须拒绝',
+      (await plan({ reply_notice_id: 'reply:11' })).code === 'NO_REPLY_TARGET');
+    page2.pop();
+  }
+  {
     const prevChildren = rw.bili.replyChildren;
     const asked = [];
     rw.bili.replyChildren = async (type, oid, root2, page) => {
@@ -2561,9 +2674,12 @@ world.cfg.mentionWatch = prevCfgM.mentionWatch;
     const deep = await rw.bili.findReplyAnchor(17, '42', {
       root,
       rpid: '',
-      notice: { mid: '101', replyText: '深处回复', at: 1795000000 },
+      notice: { mid: '101', replyText: '深处回复', at: 1795000000, commentHints: ['999999'] },
     });
     check('深楼先翻最后几页，不用从第 1 页扫到底', deep?.parent === '999999' && asked.length <= 5, JSON.stringify({ deep, asked }));
+    check('B站深楼只查到部分页面且缺少评论 ID 时拒绝猜测', !await rw.bili.findReplyAnchor(17, '42', {
+      root, notice: { mid: '101', replyText: '深处回复', at: 1795000000 },
+    }));
     rw.bili.replyChildren = prevChildren;
   }
   check('同文回复不同 B站子评论不共享去重键', firstPlan.ok && secondPlan.ok && firstPlan.dedupeKey !== secondPlan.dedupeKey);
@@ -2591,10 +2707,13 @@ world.cfg.mentionWatch = prevCfgM.mentionWatch;
   rw.bili.feed = async () => [];
   rw.compactStatus = async () => ({ policy: {}, pending: rw.store.pendingDrafts(), mustDo: [] });
   const briefIds = async () => (await rw.brief('bilibili')).inbox.map((item) => item.reply_notice_id);
+  const inboxIds = async (n) => asJson(await rw.toolStroll({ action: 'inbox', platform: 'bilibili', n })).items.map((item) => item.reply_notice_id);
   const pendingRepeat = asJson(await rw.toolAct({ ...request, reply_notice_id: 'reply:12', text: '我再换个开头说一次' }));
   check('已待审批的 B站通知换正文也不建第二份草稿', pendingRepeat.code === 'REPLY_PENDING' &&
     pendingRepeat.draftId === draft.id && rw.store.pendingDrafts().length === 1, JSON.stringify(pendingRepeat));
   check('出门简报跳过待审批通知，保留同楼其他留言', JSON.stringify(await briefIds()) === '["reply:11"]');
+  check('inbox 同样跳过待批通知，保留面板核对用的原消息', (await inboxIds()).join() === 'reply:11' &&
+    rw.inboxCache.some((item) => item.reply_notice_id === 'reply:12'));
   check('面板直发也不绕过同一目标的待批草稿', (await rw.replyToMessage('reply:12', request.text)).code === 'REPLY_PENDING' && !writes.length);
   const legacy = rw.store.addDraft(secondPlan);
   const blocked = await rw.approveDraft(legacy.id);
@@ -2613,6 +2732,8 @@ world.cfg.mentionWatch = prevCfgM.mentionWatch;
   check('同时批准两份指向同一评论的旧草稿只发送一次', concurrent.code === 'REPLY_PENDING');
   rw.store.load();
   check('已批准回复的旧通知重启后也不会回到简报', JSON.stringify(await briefIds()) === '["reply:11"]');
+  msg.reverse();
+  check('inbox 重启后先排除已回通知再限条数', (await inboxIds(1)).join() === 'reply:11');
   const sentRepeat = asJson(await rw.toolAct({ ...request, target: url, root, reply_to: second, text: '另一种说法也不能重复回' }));
   check('已发回复换成显式评论 ID 和不同正文也不建草稿', sentRepeat.code === 'DUPLICATE' && !rw.store.pendingDrafts().length && writes.length === 1);
   const oldKey = `bilibili:reply:dyn:${dyn}:r${first}:旧正文`;
@@ -2621,12 +2742,15 @@ world.cfg.mentionWatch = prevCfgM.mentionWatch;
   delete rw.store.data.seen[oldKey];
   const stale = rw.makeDraft(firstPlan);
   stale.expiresAt = new Date(Date.now() - 1_000).toISOString();
+  rw.store.markSeen('msg:11');
   check('回复草稿过期后原通知重新列为可回复', JSON.stringify(await briefIds()) === '["reply:11"]');
+  check('inbox 恢复过期草稿的通知，已读不等于已回复', (await inboxIds()).join() === 'reply:11');
   rw.store.data.lastWriteAt = Date.now() - 2_000;
   rw.store.data.lastWriteByPlat.bilibili = rw.store.data.lastWriteAt;
   const panel = await rw.replyToMessage('reply:11', request.text);
   check('面板按通知编号回复另一人，并标记该条消息',
     panel.ok && writes.length === 2 && writes[1].parent === first && !!rw.store.seenAt('msg:11'), JSON.stringify(panel));
+  check('面板处理完最后一条后 inbox 和简报均为空', !(await inboxIds()).length && !(await briefIds()).length);
 }
 
 /* ---------------- 抖音楼中楼：通知 → 计划/草稿 → 请求 ---------------- */

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { cutChars, formatDuration, humanPause, imageMimeOf, parseDouyinId, parseKeywords, stripAtName, stripAtPlaceholder, truncate } from './util.js';
+import { cutChars, formatDuration, humanPause, imageMimeOf, parseDouyinId, parseKeywords, selectFeed, stripAtName, stripAtPlaceholder, truncate } from './util.js';
 import { loadPlaywright } from './browser.js';
 
 const ROW_TIME = /(?:刚刚|今天|昨天|前天|周[一二三四五六日天]|星期[一二三四五六日天]|\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}|\d+\s*(?:秒|分钟|小时|天)前|\d+\s*天后消失)(?:\s+\d{1,2}:\d{2})?/;
@@ -129,10 +129,18 @@ const metaScript = String.raw`(() => {
 })()`;
 
 const openPlayer = String.raw`(() => {
-  return Array.from(document.querySelectorAll('video')).find((video) => {
+  let player;
+  let largest = 0;
+  for (const video of document.querySelectorAll('video')) {
     const rect = video.getBoundingClientRect();
-    return rect.width >= 120 && rect.height >= 90 && rect.bottom > 0 && rect.top < innerHeight;
-  });
+    const width = Math.min(rect.right, innerWidth) - Math.max(rect.left, 0);
+    const height = Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0);
+    if (width >= 120 && height >= 90 && width * height > largest) {
+      player = video;
+      largest = width * height;
+    }
+  }
+  return player;
 })()`;
 
 const videoReady = (at = null) => String.raw`(() => {
@@ -182,7 +190,9 @@ const noteScript = String.raw`(() => {
     .map((line) => /^(\d+)\s*\/\s*(\d+)$/.exec(line.trim())).find(Boolean);
   const clean = (text) => String(text || '').split('\n').map((line) => line.trim())
     .filter((line) => line && !/^\d+\s*\/\s*\d+$/.test(line)).join(' ');
-  const description = clean(info?.innerText) || clean(document.querySelector('meta[property="og:description"]')?.content);
+  const description = clean(info?.innerText)
+    || clean(document.querySelector('meta[property="og:description"]')?.content)
+    || clean(document.querySelector('meta[name="description"]')?.content);
   return { description, currentImage: counter ? Number(counter[1]) : null, imageCount: counter ? Number(counter[2]) : null };
 })()`;
 
@@ -2391,10 +2401,10 @@ export class DouyinBrowser {
         await humanPause(1200, 2100);
         await this.checkRisk(page, '滚动精选页');
       }
-      const raw = await page.evaluate(feedScript(Math.min(20, Math.max(limit, 6))));
+      const raw = await page.evaluate(feedScript(20));
       const items = raw.map((item) => this.mapCard(item));
       this.lastAction = `feed ${items.length}`;
-      return this.rank(items).slice(0, limit);
+      return selectFeed(items, limit, 'douyin', this.policy?.store);
     });
   }
 
@@ -2437,7 +2447,7 @@ export class DouyinBrowser {
       dur: item.duration || formatDuration(durSec),
       durSec,
       stat: `${item.like || '0'}赞`,
-      why: tags.length ? `兴趣：${tags.slice(0, 2).join('、')}` : '',
+      why: tags.length ? `兴趣：${tags.slice(0, 2).join('、')}` : '精选',
       url: item.url,
       cover: item.cover,
       _score: this.score(item, tags, durSec),
@@ -2470,21 +2480,9 @@ export class DouyinBrowser {
     const avoid = parseKeywords(this.cfg.avoid);
     const text = `${item.title} ${item.author}`.toLowerCase();
     if (avoid.some((k) => text.includes(k.toLowerCase()))) score -= 100;
-    if (this.policy?.store?.seenAt?.(`douyin:open:${item.id}`)) score -= 12;
     if (durSec > 0 && durSec < 20) score -= 2;
     if (durSec > 1800) score -= 2;
     return score;
-  }
-
-  rank(items) {
-    const seen = new Set();
-    return items
-      .sort((a, b) => b._score - a._score)
-      .filter((item) => {
-        if (seen.has(item.author)) return false;
-        seen.add(item.author);
-        return true;
-      });
   }
 
   async open(idOrUrl, { frames = 0, keep = 90 } = {}) {
@@ -2504,7 +2502,7 @@ export class DouyinBrowser {
         const meta = await page.evaluate(metaScript);
         const gallery = kind === 'note' ? await page.evaluate(noteScript) : null;
         const shots = [];
-        const requested = Math.min(3, Math.max(0, Math.trunc(frames) || 0));
+        const requested = Math.min(9, Math.max(0, Math.trunc(frames) || 0));
         let duration = meta.duration;
         let framesReason = !requested ? 'NOT_REQUESTED' : gallery ? 'NOT_VIDEO' : '';
         if (requested && !gallery) {
@@ -2514,25 +2512,35 @@ export class DouyinBrowser {
             const playableDuration = await page.evaluate(`(${openPlayer})?.duration ?? null`);
             if (Number.isFinite(playableDuration) && playableDuration > 0) duration = playableDuration;
             const frameCount = Number.isFinite(playableDuration) && playableDuration > 0 ? requested : 0;
-            for (let index = 0; index < frameCount; index += 1) {
-              const at = Math.floor(playableDuration * (index + 0.5) / requested * 10) / 10;
+            let retried = false;
+            while (shots.length < frameCount) {
+              const at = Math.floor(playableDuration * (shots.length + 0.5) / requested * 10) / 10;
               framesReason = 'SEEK_FAILED';
               const playerIndex = await page.evaluate(seekScript(at));
               if (playerIndex < 0) break;
-              framesReason = 'PLAYER_NOT_READY';
-              await page.waitForFunction(videoReady(at), undefined, { timeout: 4000 });
+              try {
+                await page.waitForFunction(videoReady(at), undefined, { timeout: 4000 });
+              } catch (error) {
+                if (retried || error.name !== 'TimeoutError' || page.url() !== landed.href) throw error;
+                await this.checkRisk(page, '抽取画面');
+                retried = true;
+                continue;
+              }
               framesReason = 'SCREENSHOT_FAILED';
               const player = page.locator('video').nth(playerIndex);
               const bytes = await player.screenshot({ type: 'jpeg', quality: 62, timeout: 3500 });
+              if (!bytes?.length) break;
               shots.push({ at, mime: 'image/jpeg', bytes });
               framesReason = '';
             }
           } catch (error) {
+            if (error.code === 'RISK') throw error;
             if (/target.*closed|target crashed|page crashed/i.test(String(error?.message ?? ''))) framesReason = 'PAGE_LOST';
           }
           if (framesReason) {
             const flags = await this.checkRisk(page, '抽取画面');
-            if (flags?.login && !(await this.isLoggedIn())) framesReason = 'LOGIN_REQUIRED';
+            if (framesReason === 'PLAYER_NOT_READY' && flags?.login && !(await this.isLoggedIn())) framesReason = 'LOGIN_REQUIRED';
+            this.log?.warn?.('stroll dy frames', { id, requested, captured: shots.length, framesReason });
           }
         }
         const frameNotes = {

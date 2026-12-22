@@ -10,6 +10,7 @@ import {
   parseCvid,
   parseDynamicId,
   parseKeywords,
+  selectFeed,
   stripAtName,
   stripTags,
   truncate,
@@ -103,7 +104,8 @@ function mapMsgFeedItem(kind, item) {
   const content = stripTags(msg.source_content || msg.message || msg.desc || '');
   if (!content) return null;
   const link = String(msg.uri ?? '');
-  const commentHints = [msg.source_id, msg.target_id].map(String).filter((id) => /^[1-9]\d*$/.test(id));
+  const commentHints = [msg.source_id, msg.target_id, msg.rpid_str, msg.rpid, /#reply(\d+)\b/.exec(link)?.[1]]
+    .map(String).filter((id) => /^[1-9]\d*$/.test(id));
   const rootRpid = String(msg.root_id ?? '') || '0';
   return {
     kind,
@@ -507,11 +509,11 @@ export class Bilibili {
   }
 
   async feed(limit = 6) {
-    const data = await this.request('/x/web-interface/popular', { ps: Math.min(20, Math.max(6, limit)), pn: 1 }, { cacheMs: 120000 });
+    const data = await this.request('/x/web-interface/popular', { ps: 20, pn: 1 }, { cacheMs: 120000 });
     const list = Array.isArray(data.list) ? data.list : [];
     const following = await this.following().catch(() => new Set());
-    const items = list.map((v) => this.mapVideo(v, following));
-    return this.rank(items).slice(0, limit);
+    const items = list.map((v) => this.mapVideo(v, following, '热榜'));
+    return selectFeed(items, limit, 'bilibili', this.store);
   }
 
   /**
@@ -594,7 +596,7 @@ export class Bilibili {
     return parts.reduce((acc, n) => acc * 60 + n, 0);
   }
 
-  mapVideo(v, following) {
+  mapVideo(v, following, source = '') {
     const title = truncate(stripTags(v.title), 48);
     const desc = stripTags(v.desc ?? '');
     const tags = this.matchTags(`${title} ${desc} ${v.tname ?? ''}`);
@@ -607,7 +609,7 @@ export class Bilibili {
       dur: formatDuration(v.duration),
       durSec: Number(v.duration) || 0,
       stat: `${formatCount(stat.like)}赞 ${formatCount(stat.view)}播`,
-      why: tags.length ? `兴趣：${tags.slice(0, 2).join('、')}` : following.has(String(v.owner?.mid ?? '')) ? '你关注的人' : '',
+      why: tags.length ? `兴趣：${tags.slice(0, 2).join('、')}` : following.has(String(v.owner?.mid ?? '')) ? '你关注的人' : source,
       url: `https://www.bilibili.com/video/${v.bvid}`,
       _score: this.score(v, tags, following),
     };
@@ -1714,14 +1716,21 @@ export class Bilibili {
 
   async findReplyAnchor(type, oid, { root, rpid, notice }) {
     if (notice && (!/^[1-9]\d*$/.test(notice.mid) || !notice.replyText || !(notice.at > 0))) return null;
+    root = String(root || '0');
+    if (root !== '0' && !/^[1-9]\d*$/.test(root)) return null;
+    const ids = new Set(notice ? notice.commentHints : [rpid]);
     const matches = (reply) => reply && /^[1-9]\d*$/.test(reply.rpid) && (notice
-      ? reply.uid === notice.mid && reply.text === notice.replyText && reply.at === notice.at
+      ? reply.uid === notice.mid && reply.text === notice.replyText && reply.at > 0 && Math.abs(reply.at - notice.at) <= 5
       : reply.rpid === rpid);
-    if (!root || root === '0' || (!notice && rpid === root)) {
+    if (root === '0' || (!notice && rpid === root)) {
       const hits = new Map();
-      for (const id of new Set(notice ? notice.commentHints : [rpid])) {
-        const reply = await this.findReply(type, oid, id);
-        if (matches(reply) && (!root || root === '0' || reply.root === '0')) {
+      for (const id of ids) {
+        if (!/^[1-9]\d*$/.test(id)) continue;
+        // 按评论号直查主楼，避开热评和最新评论列表的页数限制。
+        const thread = await this.replyChildren(type, oid, id).catch(() => null);
+        const reply = thread?.top ?? await this.findReply(type, oid, id);
+        if (reply?.rpid === id && matches(reply) && (reply.root === '0' ||
+          (root === '0' && /^[1-9]\d*$/.test(reply.root)))) {
           hits.set(reply.rpid, { root: reply.root === '0' ? reply.rpid : reply.root, parent: reply.rpid });
         }
       }
@@ -1743,31 +1752,38 @@ export class Bilibili {
       }
       return { more, count: Number(count) || 0 };
     };
-    const settled = (more) => {
+    const settled = (complete) => {
       if (hits.size > 1) return null;
-      if (!more) return hits.size === 1 ? { root, parent: hits.values().next().value } : null;
-      if (!notice && hits.size === 1) return { root, parent: hits.values().next().value };
+      const parent = hits.values().next().value;
+      if (parent && (complete || !notice)) return { root, parent };
+      if (complete) return null;
       return undefined;
     };
     const first = await take(1);
-    let done = settled(first.more);
+    let done = settled(!first.more);
     if (done !== undefined) return done;
     const last = first.count > 0 ? Math.ceil(first.count / 20) : 1;
     for (const page of [last, last - 1, last - 2]) {
       if (page <= 1 || pages.has(page)) continue;
-      let tail;
       try {
-        tail = await take(page);
+        await take(page);
       } catch {
+        pages.delete(page);
         break;
       }
-      done = settled(tail.more);
+      done = settled(pages.size === last);
       if (done !== undefined) return done;
+    }
+    // 浅楼查完才判唯一。深楼只在楼尾命中唯一的非主楼评论号时提前结束。
+    if (last > 13 && pages.size === 4 && hits.size === 1) {
+      const [parent] = hits;
+      ids.delete(root);
+      if (ids.size === 1 && ids.has(parent)) return { root, parent };
     }
     for (let page = 2; page <= 10; page++) {
       if (pages.has(page)) continue;
       const { more } = await take(page);
-      done = settled(more);
+      done = settled(!more || (first.count > 0 && pages.size === last));
       if (done !== undefined) return done;
     }
     return null;

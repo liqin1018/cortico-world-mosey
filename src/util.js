@@ -114,6 +114,26 @@ export function subtitleBudget(base, durSec, { ceiling = 72, pivot = 20 * 60 } =
   return Math.min(ceiling, Math.max(b, scaled));
 }
 
+/** 先挑未看作品，不足再补最久没看的，按作者和作品去重。 */
+export function selectFeed(items, limit, platform, store) {
+  const viewed = new Map((store?.data?.viewed ?? [])
+    .filter((v) => v.platform === platform)
+    .map((v) => [String(v.id), Date.parse(v.at) || 1]));
+  const watchedAt = (item) => store?.seenAt?.(`${platform}:open:${item.id}`) || viewed.get(String(item.id)) || 0;
+  const authors = new Set();
+  const ids = new Set();
+  const result = [];
+  items.sort((a, b) => watchedAt(a) - watchedAt(b) || b._score - a._score);
+  for (const item of items) {
+    if (result.length >= limit) break;
+    if (ids.has(item.id) || (item.author && authors.has(item.author))) continue;
+    ids.add(item.id);
+    authors.add(item.author);
+    result.push(watchedAt(item) ? { ...item, watched: true } : item);
+  }
+  return result;
+}
+
 export function formatCount(n) {
   const v = Number(n) || 0;
   if (v >= 100000000) return `${(v / 100000000).toFixed(1)}亿`;

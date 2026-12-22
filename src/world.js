@@ -4287,6 +4287,10 @@ export class StrollWorld {
     };
   }
 
+  actionableBiliInbox(items, limit) {
+    return items.filter(({ reply_notice_id }) => !this.biliReplyBlock({ reply_notice_id })).slice(0, limit);
+  }
+
   async brief(platform) {
     this.liveConfig();
     const chosen = platform === 'douyin' || platform === 'bilibili' ? platform : this.pickPlatform();
@@ -4327,7 +4331,7 @@ export class StrollWorld {
       // 抖音私信要用浏览器抓，brief 里只用已经热着的缓存（一分钟内），别让主人等十秒
       const dyItems = this.cfg.douyin && Date.now() - this._dyInboxAt < 60 * 1000 ? this._dyInbox ?? [] : [];
       if (biliItems.length || dyItems.length) this.inboxCache = [...biliItems, ...dyItems];
-      inbox = biliItems.filter(({ reply_notice_id }) => !this.biliReplyBlock({ reply_notice_id })).slice(0, 3);
+      inbox = this.actionableBiliInbox(biliItems, 3);
       if (dyItems.length) inbox = inbox.concat(dyItems).sort((a, b) => Number(b.at ?? 0) - Number(a.at ?? 0)).slice(0, 5);
     } catch (error) {
       errors.push({ platform: 'bilibili', error: error.message });
@@ -4673,12 +4677,12 @@ export class StrollWorld {
     const strangers = this.platformOff('douyin') ? [] : this.recentStrangers();
     if (p === 'bilibili') {
       if (!this.cfg.bilibili) return { ok: false, error: 'B站关着。' };
-      const items = await this.bili.inbox(clamp(n ?? 6, 1, 8));
+      const items = await this.bili.inbox(8);
       // 只换掉 B站那部分，别把抖音的缓存冲掉：两边共用这一份 inboxCache
       if (items.length) {
         this.inboxCache = [...items, ...(this.inboxCache ?? []).filter((x) => x.platform !== 'bilibili')];
       }
-      return { ok: true, platform: p, items, strangers };
+      return { ok: true, platform: p, items: this.actionableBiliInbox(items, clamp(n ?? 6, 1, 8)), strangers };
     }
     if (!this.cfg.douyin) return { ok: false, error: '抖音关着。' };
     const items = (await this.douyinInbox()).slice(0, clamp(n ?? 5, 1, 8));

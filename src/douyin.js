@@ -158,6 +158,18 @@ const seekScript = (at) => String.raw`(() => {
   return Array.from(document.querySelectorAll('video')).indexOf(video);
 })()`;
 
+// 播放器截图也会拍到上层弹窗。允许播放器自己的暂停按钮、字幕等覆盖视频。
+function videoObstruction(video) {
+  const rect = video.getBoundingClientRect();
+  const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  if (hit?.closest('#login-panel-new, #douyin-login-new-id, #douyin_login_comp_flat_panel, [id^="login-full-panel-"]')) {
+    return 'LOGIN_REQUIRED';
+  }
+  const player = video.closest('[data-e2e="player-container"]');
+  if (hit === video || (player?.contains(hit) && !hit.closest('[role="dialog"]'))) return '';
+  return 'PLAYER_OBSCURED';
+}
+
 const stateScript = String.raw`(() => {
   const like = document.querySelector('[data-e2e="video-player-digg"]');
   const follow = Array.from(document.querySelectorAll('button')).find(function (b) { return /^(关注|已关注)$/.test((b.innerText || '').trim()); });
@@ -2571,6 +2583,7 @@ export class DouyinBrowser {
             if (Number.isFinite(playableDuration) && playableDuration > 0) duration = playableDuration;
             const frameCount = Number.isFinite(playableDuration) && playableDuration > 0 ? requested : 0;
             let retried = false;
+            let triedDismiss = false;
             while (shots.length < frameCount) {
               const at = Math.floor(playableDuration * (shots.length + 0.5) / requested * 10) / 10;
               framesReason = 'SEEK_FAILED';
@@ -2586,7 +2599,26 @@ export class DouyinBrowser {
               }
               framesReason = 'SCREENSHOT_FAILED';
               const player = page.locator('video').nth(playerIndex);
-              const bytes = await player.screenshot({ type: 'jpeg', quality: 62, timeout: 3500 });
+              const obstruction = () => page.url() === landed.href
+                ? player.evaluate(videoObstruction, undefined, { timeout: 1500 })
+                : 'PAGE_CHANGED';
+              let blocked = await obstruction();
+              let bytes;
+              if (!blocked) {
+                bytes = await player.screenshot({ type: 'jpeg', quality: 62, timeout: 3500 });
+                blocked = await obstruction();
+              }
+              if (blocked) {
+                framesReason = blocked;
+                if (blocked !== 'LOGIN_REQUIRED' || triedDismiss || !this.headless) break;
+                await this.checkRisk(page, '抽取画面');
+                triedDismiss = true;
+                const close = page.locator('#douyin_login_comp_flat_panel_header svg[viewBox="0 0 37 36"]');
+                await close.click({ timeout: 1200 });
+                await close.waitFor({ state: 'hidden', timeout: 1500 });
+                this.log?.info?.('stroll dy login prompt closed', { id, at });
+                continue;
+              }
               if (!bytes?.length) break;
               shots.push({ at, mime: 'image/jpeg', bytes });
               framesReason = '';
@@ -2608,6 +2640,8 @@ export class DouyinBrowser {
           PLAYER_NOT_READY: '播放器没有在限时内加载可用画面；可能需要手动播放。',
           SEEK_FAILED: '播放器没有定位到请求的时间点。',
           SCREENSHOT_FAILED: '已定位，但没能截取播放器画面。',
+          PLAYER_OBSCURED: '播放器被弹窗或其他内容遮挡，已停止截图。',
+          PAGE_CHANGED: '抽帧时页面已切换，已停止截图。',
           PAGE_LOST: '抽帧时页面关闭或崩溃。',
           LOGIN_REQUIRED: '页面提示需要登录，请在摸鱼面板登录抖音。',
         };

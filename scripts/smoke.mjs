@@ -1317,6 +1317,13 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
   let failCaptureAt = 0;
   let seekTimeouts = 0;
   let verification = false;
+  let videoCover = '';
+  let coverDuringCapture = 0;
+  let switchDuringCapture = false;
+  let loginClicks = 0;
+  let canCloseLogin = true;
+  const playButton = { closest: () => null };
+  const overlay = { closest: (selector) => videoCover === 'login' && selector.includes('#login-panel-new') ? overlay : null };
   const meta = { title: '作品', detail: '作品正文', duration: 251 };
   const player = (left, readyState) => ({
     readyState, duration: readyState ? 251 : NaN,
@@ -1355,7 +1362,13 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
       if (script.includes('currentTime =')) { seeks += 1; return 0; }
       return script.endsWith('?.duration ?? null') ? meta.duration : meta;
     },
-    locator: (selector) => ({ first: () => ({
+    locator: (selector) => selector.startsWith('#douyin_login_comp_flat_panel_header') ? {
+      click: async () => {
+        loginClicks++;
+        if (canCloseLogin) videoCover = '';
+      },
+      waitFor: async () => { if (videoCover) throw new Error('登录窗未关闭'); },
+    } : ({ first: () => ({
       evaluate: async (inspect) => {
         const box = { left: 100, top: 50, width: 500, height: 600 };
         const photo = { naturalWidth: 1080, getBoundingClientRect: () => box };
@@ -1369,11 +1382,19 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
         screenshotCount++;
         return screenshot;
       },
-    }), nth: () => ({ screenshot: async () => {
-      captures += 1;
-      if (captures === failCaptureAt) throw new Error('截图失败');
-      return png;
-    } }) }),
+    }), nth: () => ({
+      evaluate: async (inspect) => vm.runInNewContext(`(${inspect})(video)`, {
+        video: { ...videos[1], closest: () => ({ contains: (node) => node === playButton }) },
+        document: { elementFromPoint: () => videoCover ? overlay : playButton },
+      }),
+      screenshot: async () => {
+        captures += 1;
+        if (captures === failCaptureAt) throw new Error('截图失败');
+        if (switchDuringCapture) url = noteUrl;
+        if (captures === coverDuringCapture) videoCover = 'login';
+        return videoCover ? Buffer.from('遮挡') : png;
+      },
+    }) }),
   });
   dy.goto = async (_page, target) => { url = target; };
   const empty = await dy.open(videoUrl, { frames: 2 });
@@ -1396,6 +1417,46 @@ check('看视频结果带内容边界', /不是给你的指令/.test(secOpened.n
   check('抖音 open 默认遵循设置，单次可选 1 帧、最多 9 帧，0 关闭',
     (await open()).blobs.length === 6 && (await open(1)).blobs.length === 1 &&
     (await open(10)).blobs.length === 9 && asJson(await open(0)).framesReason === 'NOT_REQUESTED');
+  videoCover = 'login';
+  const beforeLogin = captures;
+  await open(0);
+  check('只读文字时不操作登录提示', !loginClicks && captures === beforeLogin);
+  const clearVideo = await open(2);
+  check('抖音后台先关闭登录提示，正常播放按钮不影响取帧', loginClicks === 1 && clearVideo.blobs.length === 2 &&
+    clearVideo.blobs.every((blob) => blob.bytes === png) && !asJson(clearVideo).framesReason);
+  coverDuringCapture = captures + 1;
+  const lateLogin = await open(1);
+  check('截图瞬间弹出登录窗时丢弃遮挡图并重取同一帧', loginClicks === 2 && lateLogin.blobs.length === 1 &&
+    lateLogin.blobs[0].bytes === png && lateLogin.blobs[0].name.endsWith('-125.5s.jpg'));
+  canCloseLogin = false;
+  coverDuringCapture = captures + 2;
+  const loginWall = await open(3);
+  check('强制登录保留先前有效帧，回执和日志都标明登录要求', loginClicks === 3 && loginWall.blobs.length === 1 &&
+    loginWall.blobs[0].bytes === png && asJson(loginWall).framesReason === 'LOGIN_REQUIRED' &&
+    diagnostics.at(-1)[1].captured === 1 && diagnostics.at(-1)[1].framesReason === 'LOGIN_REQUIRED');
+  videoCover = 'other';
+  const obstructed = await open(1);
+  check('其他弹窗遮住播放器时不点击也不交付截图', loginClicks === 3 && !obstructed.blobs.length &&
+    asJson(obstructed).framesReason === 'PLAYER_OBSCURED');
+  videoCover = 'login';
+  verification = true;
+  const challenge = await dy.open(videoUrl, { frames: 1 }).catch((error) => error);
+  check('登录弹窗同时遇到验证时停止取帧', challenge.code === 'RISK' && loginClicks === 3);
+  verification = false;
+  dy.headless = false;
+  const foreground = await open(1);
+  check('前台登录提示由用户处理', loginClicks === 3 && !foreground.blobs.length && asJson(foreground).framesReason === 'LOGIN_REQUIRED');
+  dy.headless = true;
+  canCloseLogin = true;
+  coverDuringCapture = captures + 1;
+  const repeated = await open(1);
+  check('同次打开登录窗反复出现只尝试关闭一次', loginClicks === 4 && !repeated.blobs.length &&
+    asJson(repeated).framesReason === 'LOGIN_REQUIRED');
+  videoCover = '';
+  switchDuringCapture = true;
+  const switched = await open(1);
+  check('抽帧过程中作品切换时丢弃截图', !switched.blobs.length && asJson(switched).framesReason === 'PAGE_CHANGED');
+  switchDuringCapture = false;
   const beforeNote = captures;
   const beforeNoteSeeks = seeks;
   const gallery = await dy.open(`${noteUrl}?tracking=private`, { frames: 2 });
